@@ -1,0 +1,366 @@
+{
+ "generated_by": "release/export.py (release/contract_fixtures.py); do not edit",
+ "mix_reader_corpus": {
+  "PJ3": "Play Pearl Jam every third song",
+  "rows": [
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "also play some Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "also play some Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "also mix in some jazz"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "and some Beatles too"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "Actually, mix in some Beatles too."
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "add some Queen as well"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "plus a little jazz"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play something by the Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play something by the Beatles next"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "Play Something by the Beatles next"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play the song Something by the Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play Something"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play some Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "can you play more Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "could we get a bit more Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "I'd like to hear more Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "I want to hear more jazz"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "let's hear more Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "more Pearl Jam please"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "more beetles pls"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "pearljam every 3rd"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "can u play some pearl jam like every 3 songs"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "One Pearl Jam song out of every four please"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "every third song should be Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play a Pearl Jam song every three songs"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "Pearl Jam every 3 songs"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "Play Pearl Jam every song"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "Play Pearl Jam every third song and jazz every fifth"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "Play Pearl Jam every third song and mix in some Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "some Pearl Jam and some Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play more Pearl Jam and Queen"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "I'm in the mood for jazz"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "how about some jazz"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "we need some Christmas music in here"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "throw in a Beatles tune now and then"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play Beatles once in a while"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "lots of Queen"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "a ton more Queen"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play way less country"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "I'm sick of country"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "no country please"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "don't play any Queen"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "that's too much Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "not so much Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "ease up on the Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "a bit more often"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "make it every other"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "actually make that Queen"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "enough Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "ok that's enough"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "never mind"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "go back to how it was"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "what am I listening to"
+   },
+   {
+    "context": [],
+    "context_names_pj3": true,
+    "phrase": "what's the mix right now"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play Jeremy next"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "queue up Jeremy"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "put on Jeremy by Pearl Jam"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "can you play Yellow Submarine after this"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play another Pearl Jam song"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play any jazz song next"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "surprise me with something from the 80s"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "give me some 80s music"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play 90s rock"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play REM"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "Play the Beatles"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "start a Beatles station"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play Queens"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "more David Bowie"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "turn on some music"
+   },
+   {
+    "context": [],
+    "context_names_pj3": false,
+    "phrase": "play music"
+   }
+  ]
+ },
+ "now_playing": {
+  "HISTORY_MAX": 25
+ },
+ "schema": "parlorwave.backend_contract/1",
+ "sources": {
+  "backend/music_brain/now_playing.py": "f98337c5e23b4d6d0479c7c5bcb1093506d095d495fbbb78ec60beac2488ad0d",
+  "backend/music_brain/tests/mix_reader_corpus.py": "84115e47f553e53d1748dc84d3fe65c93c26276d2396102752914c29fb93a41d"
+ }
+}
