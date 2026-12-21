@@ -7,6 +7,12 @@ rewritten. The volume slider's screen-reader label now reads "Volume for" and th
 ParlorWave Radio icon and logo to the Home Assistant app store. Install the add-on at the same version.
 Updating from 0.1.0-alpha.5 keeps your settings.
 
+**Maintenance correction (2026-12-21).** In the first minutes after the Home Assistant host booted, a refresh
+ParlorWave asked for could be skipped. For up to a minute after a save, a DJ switch or a speaker choice, Settings
+could keep showing the previous health verdict. For up to five minutes, a Studio catalog read while the speech
+service was unreachable was not tried again. Both now refresh at once. Nothing else changed: the version, the
+add-on and your settings stay as they are.
+
 ## 0.1.0-alpha.5
 
 Alpha 5 brings written news read by the DJ, one way to start the radio from any ParlorWave screen, a station that

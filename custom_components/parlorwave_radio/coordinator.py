@@ -49,6 +49,13 @@ from .const import (BREAK_WINDOW_SCAN_INTERVAL_S, BREAK_WINDOW_STATUSES,
 
 _LOGGER = logging.getLogger(__name__)
 
+#: "Never read, or due now": the time.monotonic() stamp of a cached read that
+#: must be fetched again on the next refresh. NOT 0.0: time.monotonic() counts
+#: from the host's boot, so on a machine up for less than a TTL, "now - 0.0" is
+#: still inside that TTL and a forced refresh silently waited out the rest of
+#: it (a host that had just booted; a CI runner that had just started).
+_NEVER = float("-inf")
+
 #: The observer facts kept from /observer/status each cycle -- the answer
 #: to "which speaker is the station on", and nothing else (no rings, no
 #: counters in Home Assistant's memory).
@@ -226,16 +233,16 @@ class ParlorwaveRadioCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.output_names: dict[str, str] = {}
         self.client = client
         self._catalog: dict[str, Any] | None = None
-        self._catalog_at = 0.0
+        self._catalog_at = _NEVER
         self._voices: dict[str, Any] | None = None
-        self._voices_at = 0.0
+        self._voices_at = _NEVER
         # Home Assistant's own verdict on the tts.* entities the cached
         # shelf names, as it read at the moment that shelf was fetched.
         # A change here -- and nothing else -- means the shelf is out of
         # date before its TTL says so. See _ha_tts_availability.
         self._voices_states: dict[str, bool] | None = None
         self._health: dict[str, Any] | None = None
-        self._health_at = 0.0
+        self._health_at = _NEVER
         # when the service process last answered as started (/dj/status):
         # a different value is a restart the polls did not catch failing
         self._service_started: str | None = None
@@ -552,7 +559,7 @@ class ParlorwaveRadioCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 catalog = dict(catalog, voices=self._catalog.get("voices"))
             self._catalog = catalog
             # only mark fresh when the voice list came through
-            self._catalog_at = now if voices.get("ok") else 0.0
+            self._catalog_at = now if voices.get("ok") else _NEVER
         return self._catalog
 
     async def _health_snapshot(self) -> dict[str, Any] | None:
@@ -585,7 +592,7 @@ class ParlorwaveRadioCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         read or refused the key, or answered a request with a failure of its
         own (see is_service_failure)."""
         self._health = None
-        self._health_at = 0.0
+        self._health_at = _NEVER
         if isinstance(self.data, dict):
             self.data["health"] = None
 
@@ -595,14 +602,14 @@ class ParlorwaveRadioCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         changes what the report says (an optional service switched on or
         off): not a failure, so no "checking" state, just no waiting out
         HEALTH_TTL_S for a verdict the integration knows is out of date."""
-        self._health_at = 0.0
+        self._health_at = _NEVER
 
     def invalidate_voice_library(self) -> None:
         """Forget the cached shelf so the NEXT refresh refetches it. Called
         after a voice write: the shelf rides a five-minute TTL for the
         idle case, and without this a freshly picked voice would show as
         the old one until that TTL ran out."""
-        self._voices_at = 0.0
+        self._voices_at = _NEVER
         self._voices_states = None
 
     def _ha_tts_availability(self, lib: dict[str, Any] | None

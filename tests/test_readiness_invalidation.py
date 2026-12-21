@@ -420,5 +420,48 @@ class ASavedSpeakerIsSeenAtOnce(unittest.TestCase):
         self.assertTrue(self.step(hass)["done"])
 
 
+class AJustBootedHostStillRefreshes(Case):
+    """GitHub Actions Validate #16 (2026-12-07): time.monotonic() counts from
+    the host's boot, and "never read / read again now" used to be the stamp
+    0.0. On a machine up for less than a TTL -- a CI runner that had just
+    started, a Home Assistant host that had just booted -- "now - 0.0" was
+    still inside the TTL, so a forced refresh waited out the rest of it. The
+    clock here reads 5 s of uptime."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = Clock()
+        self.clock.now = 5.0
+        patcher = mock.patch.object(coordinator_module, "time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.refresh()
+        self.assertEqual(self.health_reads(), 1, "the first refresh read it")
+
+    def test_an_expired_report_is_read_again_on_the_next_refresh(self):
+        self.coordinator.expire_health()
+        self.refresh()
+        self.assertEqual(self.health_reads(), 2)
+
+    def test_an_invalidated_report_is_read_again_on_the_next_refresh(self):
+        self.coordinator.invalidate_health()
+        self.refresh()
+        self.assertEqual(self.health_reads(), 2)
+        self.assertEqual(self.state(), readiness.READY)
+
+    def test_a_degraded_studio_catalog_is_retried_on_the_next_cycle(self):
+        calls = []
+
+        async def studio_catalog():
+            calls.append(1)
+            return {"ok": True, "voices": {"ok": False}}   # speech unreachable
+
+        co = self.coordinator
+        with mock.patch.object(co.client, "studio_catalog", studio_catalog):
+            asyncio.run(co._catalog_snapshot())
+            asyncio.run(co._catalog_snapshot())
+        self.assertEqual(len(calls), 2, "a degraded catalog is retried")
+
+
 if __name__ == "__main__":
     unittest.main()

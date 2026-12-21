@@ -550,7 +550,7 @@ class VoicePickReflectsImmediately(unittest.TestCase):
         src = (_JD / "coordinator.py").read_text()
         body = src[src.index("def invalidate_voice_library(self)"):]
         body = body[:body.index("async def _voice_library_snapshot")]
-        self.assertIn("self._voices_at = 0.0", body)
+        self.assertIn("self._voices_at = _NEVER", body)
 
 
 class EveryVoiceCanBePreviewed(unittest.TestCase):
