@@ -7,10 +7,18 @@ never live objects) into exactly the snapshot the backend's
 
     clock     local_iso, timezone, sun_up, next_rising, next_setting
     weather   condition, temperature, observed_at, forecast_high,
-              forecast_low, hourly[time, temperature, condition] (<= 36)
+              forecast_low, hourly[time, temperature, condition,
+              precipitation_probability] (<= 36), and -- Weather
+              Intelligence V1 -- temperature_unit (F/C),
+              forecast_fetched_at, daily[time, temperature, templow,
+              condition, precipitation_probability] (<= 3) and
+              twice_daily[time, is_daytime, temperature, templow,
+              condition, precipitation_probability] (<= 4)
     calendar  events[summary, start, end] (<= 8), fetched_at
 
-That is the whole contract; nothing more
+`legacy_weather=True` builds exactly the Alpha 5 weather shape (the first
+six keys, hourly rows of time/temperature/condition) for a backend that
+refuses the forecast fields. That is the whole contract; nothing more
 is added. In particular NO description, location, attendees, GPS, person
 or presence data, and never a news section (bulletins are backend-owned).
 
@@ -25,6 +33,8 @@ from typing import Any
 
 UNAVAILABLE_STATES = ("unknown", "unavailable", "none", "")
 MAX_HOURLY = 36
+MAX_DAILY = 3
+MAX_TWICE_DAILY = 4
 MAX_EVENTS = 8
 MAX_SUMMARY = 200
 TEMP_RANGE = (-100.0, 150.0)
@@ -72,11 +82,17 @@ def _any_iso(value: Any) -> str | None:
 
 
 def clock_section(now: datetime, timezone: str | None,
-                  sun: dict[str, Any] | None) -> dict[str, Any]:
-    """The station clock, plus sun facts when sun.sun is usable."""
+                  sun: dict[str, Any] | None,
+                  country: str | None = None) -> dict[str, Any]:
+    """The station clock, plus sun facts when sun.sun is usable, plus Home
+    Assistant's own configured country (Seasonal Awareness: the only evidence
+    the backend accepts for a country's civic holidays -- never the zone)."""
     clock: dict[str, Any] = {"local_iso": now.isoformat()}
     if timezone:
         clock["timezone"] = str(timezone)[:64]
+    code = str(country or "").strip().upper()
+    if len(code) == 2 and code.isalpha() and code.isascii():
+        clock["country"] = code
     state = (sun or {}).get("state")
     if sun and state not in UNAVAILABLE_STATES:
         clock["sun_up"] = state == "above_horizon"
@@ -88,9 +104,71 @@ def clock_section(now: datetime, timezone: str | None,
     return clock
 
 
+def _unit(value: Any) -> str | None:
+    """'F' / 'C' from Home Assistant's temperature_unit ('°F', '°C')."""
+    if not isinstance(value, str):
+        return None
+    norm = value.strip().upper().replace("°", "")
+    return norm if norm in ("F", "C") else None
+
+
+def _prob(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(round(value)) if 0 <= value <= 100 else None
+
+
+def _period_row(row: Any, *, twice: bool) -> dict[str, Any] | None:
+    """One daily / twice-daily forecast row, contract fields only."""
+    if not isinstance(row, dict):
+        return None
+    raw = row.get("datetime")
+    when = _aware_iso(raw)
+    if when is None and not twice and isinstance(raw, str) and len(raw) == 10:
+        when = raw if _any_iso(raw) else None       # a date-only daily row
+    if when is None:
+        return None
+    entry: dict[str, Any] = {"time": when}
+    if twice:
+        if not isinstance(row.get("is_daytime"), bool):
+            return None
+        entry["is_daytime"] = row["is_daytime"]
+    for key in ("temperature", "templow"):
+        val = _num(row.get(key))
+        if val is not None:
+            entry[key] = val
+    cond = row.get("condition")
+    if isinstance(cond, str) and cond:
+        entry["condition"] = cond[:60]
+    prob = _prob(row.get("precipitation_probability"))
+    if prob is not None:
+        entry["precipitation_probability"] = prob
+    return entry if len(entry) > (2 if twice else 1) else None
+
+
+def _today_daytime_high(now: datetime, twice: list[dict[str, Any]] | None
+                        ) -> float | None:
+    """Today's high from a twice-daily provider (no daily list): the DAYTIME
+    period that starts on today's local date -- never tomorrow's, which is
+    the first daytime period once today's has ended."""
+    for row in twice or []:
+        if not isinstance(row, dict) or row.get("is_daytime") is not True:
+            continue
+        when = _aware_iso(row.get("datetime"))
+        if when is None:
+            continue
+        start = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        if start.astimezone(now.tzinfo).date() == now.date():
+            return _num(row.get("temperature"))
+    return None
+
+
 def weather_section(now: datetime, weather: dict[str, Any] | None,
                     daily_forecast: list[dict[str, Any]] | None = None,
-                    hourly_forecast: list[dict[str, Any]] | None = None
+                    hourly_forecast: list[dict[str, Any]] | None = None,
+                    twice_daily_forecast: list[dict[str, Any]] | None = None,
+                    *, forecast_fetched_at: datetime | None = None,
+                    legacy_weather: bool = False
                     ) -> dict[str, Any] | None:
     """The weather facts, or None when no usable weather entity is given."""
     if not weather:
@@ -98,8 +176,9 @@ def weather_section(now: datetime, weather: dict[str, Any] | None,
     state = weather.get("state")
     if not isinstance(state, str) or state in UNAVAILABLE_STATES:
         return None
+    attrs = weather.get("attributes") or {}
     out: dict[str, Any] = {"condition": state[:60], "observed_at": now.isoformat()}
-    temp = _num((weather.get("attributes") or {}).get("temperature"))
+    temp = _num(attrs.get("temperature"))
     if temp is not None:
         out["temperature"] = temp
     if daily_forecast:
@@ -109,6 +188,10 @@ def weather_section(now: datetime, weather: dict[str, Any] | None,
             out["forecast_high"] = high
         if low is not None:
             out["forecast_low"] = low
+    elif twice_daily_forecast:
+        high = _today_daytime_high(now, twice_daily_forecast)
+        if high is not None:
+            out["forecast_high"] = high
     rows = []
     for row in (hourly_forecast or [])[:MAX_HOURLY]:
         if not isinstance(row, dict):
@@ -120,9 +203,28 @@ def weather_section(now: datetime, weather: dict[str, Any] | None,
         cond = row.get("condition")
         if isinstance(cond, str) and cond:
             entry["condition"] = cond[:60]
+        prob = _prob(row.get("precipitation_probability"))
+        if prob is not None and not legacy_weather:
+            entry["precipitation_probability"] = prob
         rows.append(entry)
     if rows:
         out["hourly"] = rows
+    if legacy_weather:
+        return out
+    unit = _unit(attrs.get("temperature_unit"))
+    if unit:
+        out["temperature_unit"] = unit
+    daily = [r for r in (_period_row(x, twice=False)
+                         for x in (daily_forecast or [])[:MAX_DAILY]) if r]
+    if daily:
+        out["daily"] = daily
+    twice = [r for r in (_period_row(x, twice=True)
+                         for x in (twice_daily_forecast or [])[:MAX_TWICE_DAILY]) if r]
+    if twice:
+        out["twice_daily"] = twice
+    if forecast_fetched_at is not None and forecast_fetched_at.tzinfo and (
+            rows or daily or twice):
+        out["forecast_fetched_at"] = forecast_fetched_at.isoformat()
     return out
 
 
@@ -184,14 +286,21 @@ def build_snapshot(*, now: datetime, timezone: str | None,
                    weather: dict[str, Any] | None = None,
                    daily_forecast: list[dict[str, Any]] | None = None,
                    hourly_forecast: list[dict[str, Any]] | None = None,
-                   calendar_events: list[dict[str, Any]] | None = None
+                   calendar_events: list[dict[str, Any]] | None = None,
+                   twice_daily_forecast: list[dict[str, Any]] | None = None,
+                   forecast_fetched_at: datetime | None = None,
+                   legacy_weather: bool = False,
+                   country: str | None = None
                    ) -> dict[str, Any]:
     """The whole /dj/context payload from already-read state. `now` must
     be timezone-aware (the station clock is only meaningful with one)."""
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
-    snap: dict[str, Any] = {"clock": clock_section(now, timezone, sun)}
-    w = weather_section(now, weather, daily_forecast, hourly_forecast)
+    snap: dict[str, Any] = {"clock": clock_section(now, timezone, sun, country)}
+    w = weather_section(now, weather, daily_forecast, hourly_forecast,
+                        twice_daily_forecast,
+                        forecast_fetched_at=forecast_fetched_at,
+                        legacy_weather=legacy_weather)
     if w:
         snap["weather"] = w
     c = calendar_section(now, calendar_events)

@@ -332,5 +332,52 @@ class TheWrite(unittest.TestCase):
         self.assertIn("CONF_WEATHER_ENTITY: user_input.get(CONF_WEATHER_ENTITY)", flow)
 
 
+
+class TheAnnouncementsCalendar(unittest.TestCase):
+    """Owner 12-07: ONE calendar written to, chosen here -- automatic (a
+    selected calendar named ParlorWave Announcements), one of the selected
+    calendars as it is, or none. Never renamed or created."""
+
+    def test_automatic_by_default_and_said_when_nothing_qualifies(self):
+        hass, _ = setup(options={"calendar_entities": ["calendar.book_club", "calendar.work"]})
+        a = ws(hass, "context_sources")["announcement_calendar"]
+        self.assertEqual((a["mode"], a["active"]), ("auto", None))
+
+    def test_the_owner_chooses_a_selected_calendar_and_the_publisher_writes_there(self):
+        hass, entry = setup(options={"calendar_entities": ["calendar.book_club", "calendar.work"]})
+        hass.states.async_set("calendar.work", "on", {"friendly_name": "Work",
+                                                      "supported_features": 7})
+        out = ws(hass, "context_sources_set", {"announcement_calendar": "calendar.work"})
+        self.assertEqual(entry.options["announcement_calendar"], "calendar.work")
+        self.assertEqual(entry.options["calendar_entities"], ["calendar.book_club", "calendar.work"])
+        self.assertEqual(out["announcement_calendar"]["active"], "calendar.work")
+        self.assertTrue(by_id(out["calendars"]["entities"])["calendar.work"]["can_write"])
+        coordinator = hass.data["parlorwave_radio"][entry.entry_id]
+        self.assertEqual(coordinator.context_publisher.announcement_calendar, "calendar.work")
+        none = ws(hass, "context_sources_set", {"announcement_calendar": "none"})
+        self.assertEqual((none["announcement_calendar"]["mode"],
+                          none["announcement_calendar"]["active"]), ("none", None))
+
+    def test_only_a_selected_calendar_may_be_chosen(self):
+        hass, entry = setup(options={"calendar_entities": ["calendar.book_club"]})
+        self.assertIn("selected calendars", refusal(hass, "context_sources_set",
+                                                    {"announcement_calendar": "calendar.work"}))
+        self.assertNotIn("announcement_calendar", entry.options)
+        # ticked in the same write: allowed
+        ws(hass, "context_sources_set", {"calendars": ["calendar.book_club", "calendar.work"],
+                                         "announcement_calendar": "calendar.work"})
+        self.assertEqual(entry.options["announcement_calendar"], "calendar.work")
+        # unticked later: still chosen, said, and not written to
+        out = ws(hass, "context_sources_set", {"calendars": ["calendar.book_club"]})
+        a = out["announcement_calendar"]
+        self.assertEqual((a["chosen"], a["active"], a["problem"]),
+                         ("calendar.work", None, "not_selected"))
+
+    def test_the_options_form_keeps_the_choice(self):
+        flow = (harness.HA_ROOT / "custom_components" / "parlorwave_radio" / "config_flow.py").read_text()
+        block = flow[flow.index("data = {"):flow.index("return self.async_create_entry(title=\"\", data=data)")]
+        self.assertIn("CONF_ANNOUNCEMENT_CALENDAR", block)
+
+
 if __name__ == "__main__":
     unittest.main()

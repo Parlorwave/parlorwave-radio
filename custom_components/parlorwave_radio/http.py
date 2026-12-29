@@ -39,7 +39,7 @@ import zipfile
 from homeassistant.components.http import HomeAssistantView
 
 from .api import RadioServiceError, VoiceEngineError
-from .const import (BULLETIN_AUDIO_URL, DIAGNOSTICS_EXPORT_URL,
+from .const import (BREAK_AUDIO_URL, BULLETIN_AUDIO_URL, DIAGNOSTICS_EXPORT_URL,
                     DIAGNOSTICS_EXPORT_WINDOWS, DOMAIN, MAX_SAMPLE_BYTES,
                     VOICE_CONSENT_VERSION, VOICE_SAMPLE_SOURCES,
                     VOICE_SAMPLE_URL, VOICE_SCOPES)
@@ -261,6 +261,63 @@ class BulletinAudioView(HomeAssistantView):
         return web.Response(body=audio, content_type=ctype.split(";")[0]
                             or "audio/mpeg")
 
+
+
+class BreakAudioView(HomeAssistantView):
+    """GET one already-aired DJ break's recording, for Listen Again.
+
+    The bulletin view's twin, with one difference that matters: the caller
+    names the break by its PUBLIC REF, the short id the Air Check and the
+    history rows already carry. A break's token is the credential Music
+    Assistant's own audio route accepts, and no screen is ever given it.
+
+    Like the bulletin view this plays to the person looking at the panel
+    and does nothing else. It reaches the backend's read-only replay route,
+    so hearing a break again records no delivery, moves no break or
+    announcement state, regenerates nothing and touches no queue, player or
+    speaker. A recording that is no longer kept answers 410 with words the
+    panel can show.
+    """
+
+    url = BREAK_AUDIO_URL
+    name = "api:parlorwave_radio:break_audio"
+    requires_auth = True
+
+    async def get(self, request):
+        hass = request.app["hass"]
+        coordinator = next(iter((hass.data.get(DOMAIN) or {}).values()), None)
+        if coordinator is None:
+            return self.json({"ok": False, "code": "not_ready",
+                              "message": "ParlorWave Radio is not set up."},
+                             status_code=503)
+        ref = (request.query.get("id") or "").strip()
+        # Shape first: only a plain 16-character ref can name a break, and
+        # nothing else is given the chance to become part of a path.
+        if not re.fullmatch(r"[0-9a-f]{16}", ref):
+            return self.json({"ok": False, "code": "bad_id",
+                              "message": "That break cannot be played."},
+                             status_code=400)
+        try:
+            audio, ctype = await coordinator.client.break_audio(ref)
+        except RadioServiceError as exc:
+            _LOGGER.debug("listen again unavailable for break %s: %s", ref, exc)
+            if getattr(exc, "status", 0) == 410 \
+                    or getattr(exc, "code", "") == "expired":
+                return self.json(
+                    {"ok": False, "code": "expired",
+                     "message": "That recording is no longer available. "
+                                "Break recordings are kept for about a day."},
+                    status_code=410)
+            return self.json(
+                {"ok": False, "code": "unavailable",
+                 "message": "That break is not available to play right now."},
+                status_code=404)
+        # Imported here, not at module scope, as in BulletinAudioView -- and
+        # only once there are bytes to answer with, so a refusal needs no
+        # web stack at all.
+        from aiohttp import web
+        return web.Response(body=audio, content_type=ctype.split(";")[0]
+                            or "audio/mpeg")
 
 class DiagnosticsExportView(HomeAssistantView):
     """GET the station's retained DJ diagnostics as one ZIP (Diagnostics

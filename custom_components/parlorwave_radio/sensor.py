@@ -14,6 +14,11 @@ from homeassistant.components.sensor import SensorEntity
 from .entity import ParlorwaveRadioEntity, ma_entity_for
 from .recorder import VOLATILE_ATTRIBUTES
 
+#: The Air Check shows a break's whole script (12-08: 500 characters cut a
+#: ninety-word break mid-sentence). A bound still, far under Home
+#: Assistant's attribute limits.
+SPOKEN_MAX = 2000
+
 
 async def async_setup_entry(hass, entry, async_add_entities):
     coordinator = hass.data["parlorwave_radio"][entry.entry_id]
@@ -95,15 +100,18 @@ class DjStatusSensor(ParlorwaveRadioEntity, SensorEntity):
             "on_air_break_personality": on_air.get("personality"),
             "on_air_break_voice": on_air.get("voice"),
             "on_air_break_voice_provider": on_air.get("voice_provider"),
-            "on_air_spoken": (on_air.get("spoken_text") or "")[:500] or None,
+            "on_air_spoken": (on_air.get("spoken_text") or "")[:SPOKEN_MAX] or None,
             "last_break_at": last.get("air_start"),
             "last_break_id": last.get("id"),
+            # Listen again: the backend's own answer to "is the original
+            # recording of this break still kept?" -- never inferred here.
+            "last_break_audio": bool(last.get("audio_available")),
             "last_break_kind": last.get("kind"),
             "last_break_topics": last.get("topics"),
             "last_break_personality": last.get("personality"),
             "last_break_voice": last.get("voice"),
             "last_break_voice_provider": last.get("voice_provider"),
-            "last_spoken": (last.get("spoken_text") or "")[:500] or None,
+            "last_spoken": (last.get("spoken_text") or "")[:SPOKEN_MAX] or None,
             # what the integration is publishing for the DJ's grounded facts
             "context": self._context_summary(),
             # the allow-list, the observer, and the backend's own diagnosis:
@@ -169,7 +177,7 @@ class NowPlayingSensor(ParlorwaveRadioEntity, SensorEntity):
         # another speaker can tell the card is not about it.
         keys = ("kind", "lifecycle", "title", "artist", "album", "duration",
                 "uri", "art_url", "elapsed", "elapsed_at", "state",
-                "queue_item_id", "queue_id")
+                "queue_item_id", "queue_id", "programming", "track_service")
         return {k: card.get(k) for k in keys if card.get(k) is not None}
 
 

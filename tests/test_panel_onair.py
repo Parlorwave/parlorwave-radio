@@ -572,23 +572,20 @@ class KeptCapabilities(unittest.TestCase):
     THUMBS = SRC[SRC.index("  _thumbsState(playing) {"):
                  SRC.index("  /* The five controls, in the order")]
 
-    def test_thumbs_are_not_drawn_where_they_cannot_record_anything(self):
-        """Taste-learning writes into the local ParlorWave catalog, and the
-        verdict comes from the backend capability rather than from a guess
-        about what is playing. They used to be drawn DISABLED with the
-        reason when the answer was no; alpha.4
-        hides them instead, because no shipped install has a catalog and
-        two buttons that never work read as broken. The reason is kept in
-        the code, and a catalog install still gets live thumbs."""
-        self.assertIn("this._catalog()", self.THUMBS,
-                      "the backend's verdict, not a guess")
-        self.assertIn("hide: true", self.THUMBS)
-        self.assertIn('if (st.hide) return "";', self.THUMBS)
-        self.assertIn("${off ? \"disabled\" : \"\"}", self.THUMBS,
-                      "with a catalog, the per-kind reasons still disable")
-        self.assertIn('id="thumb-up"', self.THUMBS)
-        self.assertIn('id="thumb-down"', self.THUMBS)
+    def test_thumbs_are_universal_and_show_the_rating_the_backend_holds(self):
+        """Owner 2026-12-07: thumbs on every song, not a catalog feature and
+        not a Pandora one. The screen draws the rating the backend HOLDS
+        (read per song through parlorwave_radio/rating), marks the chosen
+        thumb with aria-pressed, and a second press clears it. (Until
+        12-07 they were hidden without a local catalog, alpha.4.)"""
+        self.assertNotIn("this._catalog()", self.THUMBS)
+        self.assertNotIn("hide: true", self.THUMBS)
+        self.assertIn('aria-pressed="${up}"', self.THUMBS)
+        self.assertIn('aria-pressed="${down}"', self.THUMBS)
+        self.assertIn("Press again to clear.", self.THUMBS)
+        self.assertIn('"parlorwave_radio/rating"', SRC)
         for spelling in ('id="thumb-up"', 'id="thumb-down"'):
+            self.assertIn(spelling, self.THUMBS)
             self.assertEqual(1, SRC.count(spelling), spelling)
 
     def test_program_audio_is_not_rateable_and_the_reason_is_its_own(self):
@@ -604,29 +601,27 @@ class KeptCapabilities(unittest.TestCase):
                          "Nothing is playing to rate."):
             self.assertIn(sentence, self.THUMBS, sentence)
 
-    def test_no_provider_feedback_is_invented_where_none_exists(self):
-        """Verified against Music Assistant 2.10: no provider it
-        serves advertises a feedback, rating or favourite feature, so
-        there is nothing provider-native to borrow. The panel must not
-        imply otherwise, and must not reach for MA's library edit as if it
-        were a rating."""
-        self.assertIn("Music Assistant does not offer a thumbs capability",
-                      self.THUMBS)
-        for banned in ("library_tracks_edit", "favourite", "favorite",
-                       "add_to_library", "rating"):
-            self.assertNotIn(banned, self.THUMBS, banned)
+    def test_the_panel_never_rates_through_music_assistant_itself(self):
+        """What a rating does per source (a library song's selection
+        weight, Pandora's own thumb) is the backend's: the screen asks for
+        up, down or clear and draws the answer. It never calls Music
+        Assistant's favourite or library edit as if they were a rating."""
+        press = SRC[SRC.index("  async _thumb(action) {"):SRC.index("  _startRadio() {")]
+        self.assertIn('"parlorwave_radio/rate"', press)
+        for banned in ("library_tracks_edit", "favorites/set_item", "add_to_library", "callService"):
+            self.assertNotIn(banned, self.THUMBS + press, banned)
 
-    def test_a_thumb_never_reports_a_success_the_catalog_did_not_take(self):
-        """The backstop the screen cannot enforce: with a catalog present
-        the song playing may still not be IN it. The service answers how
-        many rows it changed, and the integration turns zero into a
-        refusal, so a thumb that recorded nothing cannot show a green
-        Done. Pinned on both sides, because either half alone is a lie."""
-        # The panel says so where the capability is decided...
-        rationale = SRC[SRC.index("  /* WHAT A THUMB CAN ACTUALLY REACH"):
-                        SRC.index("  _thumbsState(playing) {")]
-        self.assertIn("zero into a refusal the owner reads", rationale)
-        # ...and the integration is what actually does it.
+    def test_a_thumb_never_shows_a_success_that_did_not_happen(self):
+        """The press draws the rating the backend answered with, and a
+        refusal (the song changed, the write failed) puts nothing on screen
+        but the reason, then reads the held rating again. A service that
+        refused later is said once (_ratingFailure). The thumbs SERVICE
+        still turns a write that landed nowhere into a refusal."""
+        press = SRC[SRC.index("  async _thumb(action) {"):SRC.index("  _startRadio() {")]
+        self.assertIn("res && res.ok", press)
+        self.assertIn("this._rating = null;", press)
+        self.assertIn("song_changed", press)
+        self.assertIn("  _ratingFailure(data) {", SRC)
         init = (PANEL.parent.parent / "__init__.py").read_text()
         block = init[init.index("    def _feedback(action: str):"):
                      init.index("    hass.services.async_register(DOMAIN, SERVICE_REQUEST")]
@@ -634,11 +629,32 @@ class KeptCapabilities(unittest.TestCase):
         self.assertIn("HomeAssistantError", block)
         self.assertIn("nothing to rate", block)
 
-    def test_a_thumb_says_which_song_rather_than_Done(self):
-        press = SRC[SRC.index("  _thumb(action) {"):
+    def test_a_thumb_a_music_service_took_is_not_refused(self):
+        """A Pandora song is rated at Pandora through Music Assistant: the
+        add-on names the service in `sent_to`, and that rating went
+        somewhere, so the zero-rows refusal must not fire for it. The
+        check comes first; without `sent_to` the refusal stands."""
+        init = (PANEL.parent.parent / "__init__.py").read_text()
+        block = init[init.index("    def _feedback(action: str):"):
+                     init.index("    hass.services.async_register(DOMAIN, SERVICE_REQUEST")]
+        sent = block.index('result.get("sent_to") or result.get("rated")')
+        self.assertLess(sent, block.index('result.get("updated_rows") == 0'))
+        self.assertIn("return", block[sent:sent + 80])
+
+    def test_music_services_are_read_only_through_the_integration(self):
+        init = (PANEL.parent.parent / "__init__.py").read_text()
+        self.assertIn('_command("parlorwave_radio/music_services", _music_services)', init)
+        reg = init[init.index("    async def _music_services(coordinator, msg):"):
+                   init.index('_command("parlorwave_radio/music_services"')]
+        self.assertIn("providers_status()", reg)
+        api = (PANEL.parent.parent / "api.py").read_text()
+        self.assertIn('self._call("GET", "/providers/status")', api)
+
+    def test_a_thumb_rates_the_song_on_screen_and_a_second_press_clears(self):
+        press = SRC[SRC.index("  async _thumb(action) {"):
                     SRC.index("  _startRadio() {")]
-        self.assertIn("noted for your station", press)
-        self.assertIn("data.title", press)
+        self.assertIn('st.value === dir ? "clear" : dir', press)
+        self.assertIn("{ rating: want, title }", press, "the title shown travels, so a rating never lands on the next song")
 
     def test_transport_is_music_assistants_own_and_is_never_faked(self):
         """The four transport buttons are plain media_player calls on the

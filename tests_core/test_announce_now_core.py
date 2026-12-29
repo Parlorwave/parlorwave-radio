@@ -5,7 +5,7 @@ harness applies no schema and has no response plumbing)."""
 import pytest
 import voluptuous as vol
 from homeassistant.config_entries import SOURCE_HASSIO
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from test_smoke import DOMAIN, announcement
 
@@ -38,6 +38,15 @@ async def test_switched_off_is_a_sentence(hass, backend):
     await _install(hass)
     backend.now_refuse = "disabled"
     with pytest.raises(HomeAssistantError, match="Announce now is switched off"):
+        await hass.services.async_call(DOMAIN, "announce_now", {"text": "Hi."}, blocking=True)
+
+
+async def test_a_paused_dj_speaker_is_the_callers_to_correct(hass, backend):
+    # Lab #455 N2: a refusal is a ServiceValidationError on the real core (a REST
+    # caller gets 400, not 500), with the refusal's own sentence
+    await _install(hass)
+    backend.now_refuse = "dj_speaker_not_playing"
+    with pytest.raises(ServiceValidationError, match="never sent to another speaker"):
         await hass.services.async_call(DOMAIN, "announce_now", {"text": "Hi."}, blocking=True)
 
 

@@ -1,6 +1,9 @@
 {
   "domain": "parlorwave_radio",
   "name": "ParlorWave Radio",
+  "categories": [
+    "media_entertainment.music_radio_services"
+  ],
   "codeowners": [
     "@parlorwave"
   ],
@@ -14,5 +17,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/parlorwave/parlorwave-radio/issues",
   "requirements": [],
-  "version": "0.1.0-alpha.6"
+  "version": "0.7.0"
 }

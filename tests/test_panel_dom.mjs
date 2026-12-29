@@ -472,7 +472,7 @@ test("with no speaker selected every control is disabled and says so", () => {
   for (const id of ["tr-prev", "tr-next", "tr-play"]) {
     assert.ok(html.includes(`id="${id}"`), `${id} is still drawn`);
   }
-  // the transport buttons are inert; with no catalog there are no thumbs
+  // the transport buttons are inert; the thumbs live beside Lyrics and Queue, not here
   assert.equal((html.match(/disabled/g) || []).length >= 3, true, html);
   assert.ok(!html.includes('id="thumb-up"'), "no thumbs without a catalog");
 });
@@ -494,28 +494,6 @@ test("an unsupported control explains itself instead of failing silently", () =>
   assert.ok(!next.slice(0, next.indexOf(">")).includes("disabled"));
 });
 
-test("thumbs are not drawn when there is no catalog (alpha.4)", () => {
-  // no dj_status entity at all: the backend has published no catalog
-  const el = withPlayer("playing", ALL);
-  assert.equal(el._renderThumbs(true), "", "nothing to record into, nothing drawn");
-  assert.ok(!el._renderTransport(true).includes('class="tsep"'),
-            "no orphan divider where the thumbs used to be");
-  const st = el._thumbsState(true);
-  assert.equal(st.hide, true);
-  assert.ok(st.why.includes("local ParlorWave music catalog"), "the reason is kept");
-});
-
-test("thumbs become live when the backend publishes a usable catalog", () => {
-  const el = withPlayer("playing", ALL);
-  el._entityMap.dj_status = "sensor.dj";
-  el._hass.states["sensor.dj"] = {
-    state: "idle", attributes: { catalog: { usable: true, track_count: 900 } },
-  };
-  const html = el._renderThumbs(true);
-  const up = html.slice(html.indexOf('id="thumb-up"'));
-  assert.ok(!up.slice(0, up.indexOf(">")).includes("disabled"),
-            "a real catalog enables the thumb");
-});
 
 // ======================================================================
 // 3b. THE DISPLAY MOVES ONLY WHILE AUDIO DOES
@@ -619,36 +597,112 @@ test("a DJ break or a bulletin cannot be rated, and says so", () => {
   }
 });
 
-test("with a catalog and music playing the thumb is live", () => {
-  const el = withCatalog(true, "music");
-  assert.equal(el._thumbsState(true).can, true);
-  assert.ok(el._renderTransport(true).includes('class="tsep"'), "the divider comes back with the thumbs");
-  const html = el._renderThumbs(true);
-  const up = html.slice(html.indexOf('id="thumb-up"'));
-  assert.ok(!up.slice(0, up.indexOf(">")).includes("disabled"));
-});
-
-test("no catalog outranks everything, with the true reason", () => {
-  const st = withCatalog(false, "music")._thumbsState(true);
-  assert.equal(st.can, false);
-  assert.equal(st.hide, true);
-  assert.ok(st.why.includes("local ParlorWave music catalog"));
-  assert.ok(st.why.includes("Music Assistant does not offer a thumbs capability"));
-});
-
-test("a thumb names the song rather than reporting a bare Done", () => {
-  const el = withCatalog(true, "music");
+// --- universal ratings (Owner 2026-12-07): every song, the held rating shown ---
+function withRating(data) {
+  const el = withCatalog(false, "music");          // no catalog: thumbs are still there
   el._hass.states["media_player.den"].attributes.media_title = "Tin Lantern";
   el._hass.states["media_player.den"].attributes.media_artist = "Wren Hollis";
+  el._rating = { key: el._ratingKey(), at: Date.now(), data };
+  return el;
+}
+
+test("thumbs are on every song, with no catalog, and show the rating the backend holds", () => {
+  const el = withRating({ ok: true, rateable: true, rating: "up" });
+  const st = el._thumbsState(true);
+  assert.equal(st.can, true);
+  assert.equal(st.value, "up");
+  const html = el._renderThumbs(true);
+  const tag = html.slice(html.lastIndexOf("<button", html.indexOf('id="thumb-up"')));
+  assert.ok(/class="icon on"/.test(tag.slice(0, tag.indexOf(">") + 1)), "the chosen thumb is marked");
+  assert.ok(html.includes('aria-pressed="true"') && html.includes('aria-pressed="false"'));
+  assert.ok(html.includes("Press again to clear."));
+});
+
+test("a thumb the service never confirms is outlined, not filled, and said once (Lab 12-07 D3)", () => {
+  const data = { ok: true, rateable: true, rating: "down", service: "Pandora",
+                 service_status: "unconfirmed", song: { title: "Tin Lantern", uri: "pandora--a1://track/TR:1" } };
+  const el = withRating(data);
+  const html = el._renderThumbs(true);
+  assert.ok(html.includes('class="icon on unconfirmed"'));
+  assert.ok(html.includes("passed to Pandora, not confirmed"));
+  assert.ok(!html.includes("sending to Pandora"));
+  const said = [];
+  el._setNotice = (ok, text) => said.push(text);
+  el._ratingFailure(data);
+  el._ratingFailure(data);
+  assert.equal(said.length, 1);
+  assert.ok(/doesn\u2019t confirm a thumbs-down/.test(said[0]) && said[0].includes("not confirmed"));
+  el._ratingFailure(Object.assign({}, data, { rating: "none" }));
+  assert.ok(/may still hold your old thumb/.test(said[1]));
+});
+
+test("a rating a service is still answering is drawn as sending, naming the service", () => {
+  const html = withRating({ ok: true, rateable: true, rating: "down", service: "Pandora",
+                            service_status: "sending" })._renderThumbs(true);
+  assert.ok(html.includes("sending to Pandora"));
+  assert.ok(html.includes('class="icon on sending"'));
+});
+
+test("what cannot be rated says why, and nothing is pressed", () => {
+  const stream = withRating({ ok: true, rateable: false, rating: "none" })._thumbsState(true);
+  assert.equal(stream.can, false);
+  assert.match(stream.why, /can\u2019t be rated/);
+  const unread = withCatalog(false, "music");
+  unread._hass.states["media_player.den"].attributes.media_title = "Tin Lantern";
+  assert.equal(unread._thumbsState(true).can, false, "not read yet: not pressable");
+});
+
+test("the thumbs sit at the right of the control row, after Lyrics and Queue", () => {
+  const src = readFileSync(PANEL, "utf8");
+  const onair = src.slice(src.indexOf("  _renderOnAir() {"), src.indexOf("  _renderThumbs(playing) {"));
+  const row = onair.slice(onair.indexOf('<div class="stage-actions">'));
+  assert.ok(row.indexOf('id="drawer-queue"') < row.indexOf('class="np-rate"'), "after Queue");
+  assert.ok(row.indexOf("this._renderTransport(") < row.indexOf("this._renderThumbs("));
+  assert.ok(!src.slice(src.indexOf("  _renderTransport(playing) {"),
+                       src.indexOf("  _transportWhy(t) {")).includes("_renderThumbs"),
+            "the transport group no longer carries them");
+  assert.match(src, /\.np-rate \{[^}]*margin-left:auto/);
+  assert.match(src, /\.stage-actions \{[^}]*margin-top:18px/);
+});
+
+test("a press rates the song on screen; the same thumb again clears it", async () => {
+  const el = withRating({ ok: true, rateable: true, rating: "none" });
   const calls = [];
-  el._svc = (d, s, data, key, okText) => { calls.push({ d, s, data, key, okText }); };
-  el._thumb("thumbs_up");
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].s, "thumbs_up");
-  assert.equal(calls[0].data.title, "Tin Lantern");
-  assert.ok(calls[0].okText.includes("Tin Lantern"),
-            "the banner should say which song was rated");
-  assert.ok(!/^Done/.test(calls[0].okText));
+  el._ws = (type, extra) => { calls.push([type, extra]);
+    return Promise.resolve({ ok: true, rating: extra.rating === "clear" ? "none" : extra.rating }); };
+  el._render = () => {};
+  await el._thumb("thumbs_up");
+  assert.deepEqual(calls[0], ["parlorwave_radio/rate",
+    { rating: "up", title: "Tin Lantern", entity_id: "media_player.den" }]);
+  assert.equal(el._thumbsState(true).value, "up");
+  await el._thumb("thumbs_up");
+  assert.equal(calls[1][1].rating, "clear");
+  assert.equal(el._thumbsState(true).value, "none");
+  await el._thumb("thumbs_down");
+  assert.equal(calls[2][1].rating, "down");
+});
+
+test("a refused rating shows nothing pressed and says why", async () => {
+  const el = withRating({ ok: true, rateable: true, rating: "none" });
+  const notes = [];
+  el._setNotice = (ok, text) => notes.push([ok, text]);
+  el._render = () => {};
+  el._ws = () => Promise.resolve({ ok: false, reason: "song_changed" });
+  await el._thumb("thumbs_up");
+  assert.equal(el._rating, null, "read again: only the held rating is ever drawn");
+  assert.equal(notes[0][0], false);
+  assert.match(notes[0][1], /song changed/);
+});
+
+test("a service that refused later is said once", () => {
+  const el = withRating({ ok: true, rateable: true, rating: "none" });
+  const notes = [];
+  el._setNotice = (ok, text) => notes.push(text);
+  const d = { service: "Pandora", song: { title: "Tin Lantern", uri: "pandora://track/1" },
+              failed: { wanted: "up" } };
+  el._ratingFailure(d); el._ratingFailure(d);
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /Pandora didn't take the thumbs-up/);
 });
 
 // ======================================================================

@@ -37,8 +37,8 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 
 from .api import (RadioServiceAuthError, RadioServiceClient,
                   RadioServiceConnectionError, RadioServiceError)
-from .const import (CONF_API_KEY, CONF_CALENDAR_ENTITIES, CONF_DJ_OUTPUTS,
-                    CONF_HOST, CONF_INSTANCE_ID, CONF_PORT, CONF_WEATHER_ENTITY,
+from .const import (CONF_ANNOUNCEMENT_CALENDAR, CONF_API_KEY, CONF_CALENDAR_ENTITIES, CONF_DJ_OUTPUTS,
+                    CONF_HOST, CONF_INSTANCE_ID, CONF_PORT, CONF_VOICE_CONTROL, CONF_WEATHER_ENTITY,
                     DEFAULT_PORT, DOMAIN)
 
 STEP_USER_SCHEMA = vol.Schema({
@@ -392,10 +392,18 @@ class ParlorwaveRadioOptionsFlow(config_entries.OptionsFlow):
                 except RadioServiceError:
                     errors["base"] = "outputs_write_failed"
             if not errors:
-                return self.async_create_entry(title="", data={
+                data = {
                     CONF_WEATHER_ENTITY: user_input.get(CONF_WEATHER_ENTITY) or "",
                     CONF_CALENDAR_ENTITIES: list(user_input.get(CONF_CALENDAR_ENTITIES) or []),
-                })
+                    # opt-in: only a ticked box turns it on
+                    CONF_VOICE_CONTROL: user_input.get(CONF_VOICE_CONTROL) is True,
+                }
+                # the announcements calendar is chosen in ParlorWave's own
+                # Settings; this form keeps it as it is
+                if CONF_ANNOUNCEMENT_CALENDAR in self.config_entry.options:
+                    data[CONF_ANNOUNCEMENT_CALENDAR] = self.config_entry.options[
+                        CONF_ANNOUNCEMENT_CALENDAR]
+                return self.async_create_entry(title="", data=data)
         current = self.config_entry.options
         fields: dict[Any, Any] = {
             vol.Optional(CONF_WEATHER_ENTITY,
@@ -404,6 +412,8 @@ class ParlorwaveRadioOptionsFlow(config_entries.OptionsFlow):
             vol.Optional(CONF_CALENDAR_ENTITIES,
                          description={"suggested_value": list(current.get(CONF_CALENDAR_ENTITIES) or [])}):
                 selector.EntitySelector(selector.EntitySelectorConfig(domain="calendar", multiple=True)),
+            vol.Optional(CONF_VOICE_CONTROL,
+                         default=current.get(CONF_VOICE_CONTROL) is True): selector.BooleanSelector(),
         }
         if outputs_ok:
             fields[vol.Optional(CONF_DJ_OUTPUTS,

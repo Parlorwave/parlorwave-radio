@@ -50,6 +50,24 @@ mix:
       selector:
         text:
 
+assist_request:
+  name: Ask ParlorWave like a voice device
+  description: >
+    The words a Home Assistant voice device heard ("Play Lumen Row", "Skip", "Turn it
+    down", "Stop the DJ for a while", "Go back to my normal radio"), answered exactly as
+    Assist's ParlorWave sentence trigger answers them. A listener's request, never an
+    administrator's. Returns the spoken reply.
+  fields:
+    text:
+      required: true
+      example: "Play some Christmas music"
+      selector:
+        text:
+    device_id:
+      description: The voice device that heard the words (its room picks the speaker).
+      selector:
+        device:
+
 start_radio_from_current:
   name: Start radio from current song
   description: >
@@ -72,10 +90,10 @@ start_radio_from_current:
 thumbs_up:
   name: Thumbs up
   description: >
-    Positive feedback for the playing track (or a named one). It teaches
-    taste only to a local ParlorWave music catalog, which the published
-    add-on does not include; without one it is noted against the playing
-    session and changes nothing else.
+    Like the playing song (or a named one). A song from your music library
+    is picked a little more often by ParlorWave's stations; a Pandora song's
+    thumbs-up is sent to Pandora through Music Assistant. The same rating
+    as the Now Playing thumbs and the Request Line.
   fields: &feedback_fields
     artist:
       selector:
@@ -95,10 +113,10 @@ thumbs_up:
 thumbs_down:
   name: Thumbs down
   description: >
-    Negative feedback for the playing track (or a named one). It teaches
-    taste only to a local ParlorWave music catalog, which the published
-    add-on does not include; without one it is noted against the playing
-    session and changes nothing else.
+    Dislike the playing song (or a named one). ParlorWave's stations stop
+    picking a library song by themselves (asking for it by name still
+    plays it; nothing is deleted); a Pandora song's thumbs-down is sent to
+    Pandora through Music Assistant. It never skips the song.
   fields: *feedback_fields
 
 voice_note:
@@ -244,3 +262,135 @@ announce_now_cancel:
       description: The id returned by announce_now.
       selector:
         text:
+
+programming_save_policy:
+  name: Save standing programming
+  description: >
+    Administrators and automations only, and only while the add-on's
+    Programming Calendar is on. Sets up (or, with policy_id, replaces) a
+    standing policy, such as one song in every three by an artist until a
+    date. Without confirm it answers with what it would set up and stores
+    nothing; with confirm it stores it and says how to undo it.
+  fields:
+    subject:
+      required: true
+      description: What the policy is about, as the library names it (an artist, a genre, a decade or a theme).
+      selector:
+        text:
+    mode:
+      required: true
+      description: cadence (one song in every N), prefer (more of it) or avoid (keep it out of what the station adds).
+      selector:
+        select:
+          options:
+            - cadence
+            - prefer
+            - avoid
+    every_n:
+      description: For cadence, one song in every N (2 to 10).
+      selector:
+        number:
+          min: 2
+          max: 10
+    level:
+      description: For prefer, how much more.
+      selector:
+        select:
+          options:
+            - light
+            - normal
+            - heavy
+    date_start:
+      description: First day, YYYY-MM-DD (a new policy starts today when left out; an edit keeps its own).
+      selector:
+        text:
+    date_end:
+      description: >
+        Last day, YYYY-MM-DD (a new policy runs until cancelled when left out; an edit
+        keeps its own, and cannot remove it: cancel and create again).
+      selector:
+        text:
+    weekdays:
+      description: Days of the week (monday to sunday); a new policy runs every day when left out, an edit keeps its own.
+      selector:
+        object:
+    time_start:
+      description: >
+        Daily start, HH:MM (a new policy runs all day when left out; an edit keeps its own
+        hours, and cannot remove them: cancel and create again).
+      selector:
+        text:
+    time_end:
+      description: Daily end, HH:MM.
+      selector:
+        text:
+    policy_id:
+      description: The policy to replace (an edit); leave out to create one.
+      selector:
+        text:
+    player:
+      description: >
+        The speaker whose station the policy is for. A new policy names either
+        a speaker or all_stations; an edit keeps its station when left out.
+      selector:
+        text:
+    all_stations:
+      description: >
+        The policy is for every station. A new policy names either a speaker or
+        this; an edit keeps its scope when left out.
+      selector:
+        boolean:
+    confirm:
+      description: Store it. Without this the answer is only what would be set up.
+      default: false
+      selector:
+        boolean:
+
+programming_cancel:
+  name: Cancel standing programming
+  description: >
+    Administrators and automations only. Cancels a standing policy for good;
+    scheduled songs are never touched. Without confirm it answers with what it
+    would cancel and changes nothing.
+  fields:
+    policy_id:
+      required: true
+      description: The policy's id, as programming_save_policy returned it.
+      selector:
+        text:
+    confirm:
+      description: Cancel it. Without this the answer is only what would be cancelled.
+      default: false
+      selector:
+        boolean:
+
+programming_suspend:
+  name: Rest standing programming
+  description: >
+    Administrators and automations only. Rests one standing policy, or all of
+    them, until a time up to seven days away (tonight when no time is given).
+    Scheduled songs still play.
+  fields:
+    target:
+      description: A policy id, or * for all standing programming.
+      default: "*"
+      selector:
+        text:
+    until:
+      description: When the rest ends, an ISO time with its zone.
+      selector:
+        text:
+    hours:
+      description: Or how many hours the rest lasts (at most 168).
+      selector:
+        number:
+          min: 0
+          max: 168
+    confirm:
+      description: >
+        Rest it. Needed when the rest lifts a keep-out on every station (all
+        standing programming, or an all-stations keep-out); without it that
+        answer is only what would rest.
+      default: false
+      selector:
+        boolean:

@@ -149,7 +149,13 @@ class PublisherContracts(unittest.TestCase):
         self.assertNotIn("hass.async_create_task(", PUB)
         self.assertIn("self._stopped = True", PUB[PUB.index("async def async_stop"):])
         body = PUB[PUB.index("async def async_publish"):]
-        self.assertEqual(body.count("if self._stopped:\n"), 2, "checked before and after gathering")
+        # before and after gathering, and again before the Alpha 5-shape
+        # re-send (Weather Intelligence V1): the refused post was an await too
+        # before and after gathering, and before each re-send: the Alpha 5
+        # forecast shape (Weather V1) and the clock without its country
+        # (Seasonal Awareness V1)
+        self.assertEqual(body.count("if self._stopped:\n"), 4,
+                         "checked before and after gathering, and before each re-send")
 
     def test_wired_into_setup_and_unload(self):
         self.assertIn("ContextPublisher(hass, entry, client, coordinator)", INIT)

@@ -169,5 +169,42 @@ class TheCustomerFacingHealthDocument(unittest.TestCase):
         self.assertEqual(self._walk(document), [])
 
 
+class TheAnnounceVolumeCap(unittest.TestCase):
+    """Owner D2: a speaker above Music Assistant's announce-volume cap is a
+    warning in plain words, with the cap the backend read."""
+
+    _walk = TheCustomerFacingHealthDocument._walk
+
+    def hint(self, **extra):
+        p = problem(readiness.ANNOUNCE_VOLUME_ABOVE_CAP, "warning", "announcements",
+                    summary="Announcements may play quieter than your music: Music "
+                            "Assistant caps announcement volume at 60% on "
+                            "media_player.fixture_speaker, and the speaker is set to 90%",
+                    action="raise Maximum announcement volume for this speaker")
+        p.update(extra)
+        return p
+
+    def warning(self, p):
+        document = doc(report=health([p]))
+        self.assertEqual(document["blockers"], [])
+        self.assertEqual(self._walk(document), [])
+        return next(w for w in document["warnings"]
+                    if w["code"] == readiness.ANNOUNCE_VOLUME_ABOVE_CAP)
+
+    def test_with_the_cap_the_backend_read(self):
+        w = self.warning(self.hint(announce_volume_max=60, volume=90))
+        self.assertEqual(w["title"], "Announcements may play quieter than your music")
+        self.assertIn("caps announcement volume at 60%", w["detail"])
+        self.assertIn("Maximum announcement volume", w["detail"])
+        self.assertIn("never changes Music Assistant's settings", w["detail"])
+        self.assertNotIn("media_player", w["detail"])
+
+    def test_without_a_usable_number_the_copy_says_no_number(self):
+        for cap in (None, "75", 140, True):
+            w = self.warning(self.hint(announce_volume_max=cap))
+            self.assertNotIn("%", w["detail"], cap)
+            self.assertIn("Maximum announcement volume", w["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

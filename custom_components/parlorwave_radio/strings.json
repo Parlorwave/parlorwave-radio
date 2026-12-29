@@ -48,7 +48,11 @@
         "data": {
           "dj_outputs": "DJ-enabled outputs",
           "weather_entity": "Weather",
-          "calendar_entities": "Calendars"
+          "calendar_entities": "Calendars",
+          "voice_control": "Voice control through Assist"
+        },
+        "data_description": {
+          "voice_control": "Off unless you turn it on. When on, ParlorWave answers everyday music phrases said to any Assist voice device in this home before Home Assistant does: \"play ...\", \"skip\", \"pause the music\", \"turn it up\", \"what's playing\", \"I love this song\", \"stop the DJ for an hour\", \"announce ...\". Words that are not for ParlorWave go on to Home Assistant as usual. It also offers a ParlorWave tool to Assist's AI conversation agents. Turning it off removes all of this at once."
         }
       }
     },
@@ -57,9 +61,17 @@
     }
   },
   "issues": {
+    "addon_too_old": {
+      "title": "Update the ParlorWave Radio add-on",
+      "description": "This ParlorWave Radio integration ({integration_version}) needs a newer ParlorWave Radio add-on than the one installed ({addon_version}). Some screens and controls may not work until it is updated. Update the add-on under Settings → Apps → ParlorWave Radio. The add-on is checked when Home Assistant starts ParlorWave Radio: after the update, restart Home Assistant or reload ParlorWave Radio under Settings → Devices & services for this notice to clear."
+    },
+    "integration_too_old": {
+      "title": "Update the ParlorWave Radio integration",
+      "description": "The ParlorWave Radio add-on ({addon_version}) needs a newer ParlorWave Radio integration than this one ({integration_version}). Some screens and controls may not work until it is updated. Update the integration in the Marketplace: open Settings → Marketplace, then ParlorWave Radio, and update it. Then restart Home Assistant for this notice to clear."
+    },
     "addon_version_mismatch": {
       "title": "ParlorWave Radio add-on and integration versions differ",
-      "description": "The ParlorWave Radio add-on runs {addon_version} and this integration is {integration_version}. They are released together and must be on the same version, or some screens and controls may not work. Update the one that is behind: the integration in HACS, the add-on under Settings → Apps → ParlorWave Radio (Settings → Add-ons before Home Assistant 2026.10). The versions are compared when Home Assistant starts ParlorWave Radio: after an update, restart Home Assistant or reload ParlorWave Radio under Settings → Devices & services for this notice to clear."
+      "description": "The ParlorWave Radio add-on runs {addon_version} and this integration is {integration_version}. Restart Home Assistant or reload ParlorWave Radio under Settings → Devices & services: if they cannot work together, a notice saying which one to update takes the place of this one."
     }
   }
 }

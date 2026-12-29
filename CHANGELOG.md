@@ -1,17 +1,71 @@
 # Changelog
 
+
+## 0.7.0
+
+ParlorWave Radio 0.7.0 is the first release with a plain version number. It follows 0.1.0-alpha.6 and is still a
+Public Alpha. Upgrading from Alpha 6? Open Settings → Marketplace → ParlorWave Radio to find this update. Once
+you're running 0.7.0, future stable releases should appear under Settings → Updates. Install the add-on 0.7.0
+with it; see "Updating from 0.1.0-alpha.6" in the README. Your settings, stations and voices are kept.
+
+**New**
+
+- **Voice control through Assist (off until you turn it on).** In ParlorWave's Settings, under *Voice control and
+  music knowledge*, or in the integration's options. When it is on, say "play …", "skip", "turn it up", "what's
+  playing", "I love this song", "stop the DJ for an hour" or "announce …" to any Assist voice device. Phrases that
+  are not for ParlorWave go on to Home Assistant as usual, and Assist's AI conversation agents are offered a
+  ParlorWave tool. Turning it off removes all of this at once.
+- **Ratings.** Thumbs up and down on Now Playing: one rating per song, whichever service it came from.
+- **What's planned.** A card on Station lists the announcements waiting to air and any question the Request Line
+  is waiting on, and says when things aired. A waiting announcement can be edited or cancelled there.
+- **Listen Again.** Play an aired DJ break again on this device, from Air Check and History.
+- **Pandora through Music Assistant.** Start a saved Pandora station from the Request Line ("play my Night Drive
+  station"), and see which service is choosing the music on Now Playing.
+- **Announcements by conversation.** Ask the Request Line to announce something at a time ("announce at 6 PM
+  that dinner is ready"), and change or cancel one that has not aired. They are written to one calendar,
+  chosen in Settings under *Announcements calendar*; every other calendar is only read.
+- **Add artists and albums to Music Assistant (off until you turn it on).** Lets the DJ learn about streamed
+  artists by adding them to your Music Assistant library; see the add-on's notes.
+- **A compatibility check.** If this integration and the add-on cannot work together, **Settings → Repairs** says
+  which one to update.
+
+**Improved**
+
+- The Request Line looks for a requested song on your music services too, asks which artist when a title has
+  more than one, keeps a request through a break or the news, and lets you take it back ("cancel that"). "Again",
+  "please" and "on Pandora" are understood.
+- Settings explains the announcements calendar, the music services Music Assistant connects, and Music
+  Assistant's announcement volume cap.
+
+**Fixed**
+
+- Only one preview player plays at a time.
+- Asking to play the song that is already playing no longer restarts it.
+- "Rest of the day" ends at midnight.
+- Answering "yes" to "which speaker?" asks again instead of guessing.
+- Station says when a speaker is playing a Music Assistant mix, such as an Endless Mix, that a station cannot
+  start on, instead of the start never finishing.
+- Announce Now (from the Request Line, the Home Assistant action or voice) names no speaker: it goes to the
+  speaker the DJ is on, and it is now never sent to a speaker you have stopped listening on. If the DJ's speaker
+  is paused or no longer one of its speakers, nothing goes out and you are told why.
+- When the Home Assistant action *Announce now* is refused, Home Assistant now shows it as something you can
+  correct, such as a paused speaker or a switched-off setting, instead of as an internal error.
+- Pressing Start on a speaker that is grouped with others in Music Assistant says it is grouped right now,
+  instead of calling it a speaker group.
+
+**Known limitations**
+
+- Near the end of the 30 minutes the DJ stays with a paused speaker, the *Station playing on* sensor can still
+  name the paused speaker for a few minutes after Announce Now has already moved to the speaker now playing.
+
+The add-on's notes list what changed on the air.
+
 ## 0.1.0-alpha.6
 
 A maintenance release of Alpha 5. The code is 0.1.0-alpha.5's, with example text in code comments and tests
 rewritten. The volume slider's screen-reader label now reads "Volume for" and the speaker's name. Added the
 ParlorWave Radio icon and logo to the Home Assistant app store. Install the add-on at the same version.
 Updating from 0.1.0-alpha.5 keeps your settings.
-
-**Maintenance correction (2026-12-21).** In the first minutes after the Home Assistant host booted, a refresh
-ParlorWave asked for could be skipped. For up to a minute after a save, a DJ switch or a speaker choice, Settings
-could keep showing the previous health verdict. For up to five minutes, a Studio catalog read while the speech
-service was unreachable was not tried again. Both now refresh at once. Nothing else changed: the version, the
-add-on and your settings stay as they are.
 
 ## 0.1.0-alpha.5
 

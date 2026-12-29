@@ -235,6 +235,23 @@ class RadioServiceClient:
     async def outputs(self) -> dict[str, Any]:
         return await self._call("GET", "/outputs")
 
+    async def rating(self, queue_id: str = "") -> dict[str, Any]:
+        """GET /ratings/current: the song playing on a queue and its rating."""
+        from urllib.parse import quote
+        return await self._call("GET", "/ratings/current"
+                                + (f"?queue_id={quote(queue_id, safe='')}" if queue_id else ""))
+
+    async def rate(self, rating: str, *, queue_id: str = "", title: str = "") -> dict[str, Any]:
+        """POST /ratings/current: up, down or clear for the song playing."""
+        body = {"rating": rating, "queue_id": queue_id, "title": title}
+        return await self._call("POST", "/ratings/current", {k: v for k, v in body.items() if v})
+
+    async def providers_status(self) -> dict[str, Any]:
+        """GET /providers/status: the music services Music Assistant
+        connects (Pandora), their disclosure and what the account allows.
+        Read only."""
+        return await self._call("GET", "/providers/status")
+
     async def health_problems(self) -> dict[str, Any]:
         """GET /health/problems: structured problems + feature facts."""
         return await self._call("GET", "/health/problems")
@@ -244,6 +261,31 @@ class RadioServiceClient:
 
     async def news_status(self) -> dict[str, Any]:
         return await self._call("GET", "/news/status")
+
+    async def programming_agenda(self) -> dict[str, Any]:
+        """Everything the station has planned, in one shape: announcements,
+        scheduled songs, standing and seasonal programming, rests and each
+        queue's temporary mix. Read-only (GET /programming)."""
+        return await self._call("GET", "/programming")
+
+    async def programming_act(self, entry_id: str, action: str, *, confirm: bool = False,
+                              caller_is_admin: bool = False,
+                              caller_source: str = "", text: str | None = None,
+                              calendar_written: bool = False) -> dict[str, Any]:
+        """Rest, Resume, Cancel or Edit one agenda entry by its id ("*" with
+        back_to_normal for everything). The backend routes it to the store
+        that owns the entry and holds who-may-do-what; a refusal is
+        {ok: false, reason, message} with nothing changed. `text`: an
+        announcement edit's new words. `calendar_written`: this integration
+        has made the calendar change the backend answered with."""
+        body: dict[str, Any] = {
+            "entry_id": entry_id, "action": action, "confirm": bool(confirm),
+            "caller_is_admin": bool(caller_is_admin), "caller_source": caller_source}
+        if text is not None:
+            body["text"] = text
+        if calendar_written:
+            body["calendar_written"] = True
+        return await self._call("POST", "/programming/act", body)
 
     async def news_history(self, limit: int = 20) -> dict[str, Any]:
         """What the Newsroom actually did, newest first. Read-only."""
@@ -258,6 +300,18 @@ class RadioServiceClient:
         client anyway so the browser never needs the backend's address."""
         _status, body, ctype = await self._call_binary(
             "GET", f"/news/audio/{token}.mp3")
+        return body, ctype or "audio/mpeg"
+
+    async def break_audio(self, ref: str) -> tuple[bytes, str]:
+        """One already-aired DJ break's own recording, for Listen Again.
+
+        Asked by the break's public ref on the backend's read-only replay
+        route -- not the route Music Assistant fetches, which records each
+        fetch as a delivery and answers a finished break with silence.
+        A refusal keeps its status: 410 means the recording is no longer
+        kept, 404 that the break is not known."""
+        _status, body, ctype = await self._call_binary(
+            "GET", f"/dj/breaks/{ref}/audio")
         return body, ctype or "audio/mpeg"
 
     # --- the two optional services ---------------------------------------
@@ -383,17 +437,72 @@ class RadioServiceClient:
             body["artist"] = artist
         return await self._call("POST", "/request/song", body, timeout_s=60.0)
 
-    async def mix(self, text: str, player: str = "") -> dict[str, Any]:
+    async def programming_admin_status(self) -> dict[str, Any]:
+        """Whether this backend has the Programming Calendar's admin doors
+        ({"enabled": bool}); an older backend has no route (an error: off)."""
+        return await self._call("GET", "/programming/admin")
+
+    async def programming_save_policy(self, fields: dict[str, Any], *, confirm: bool,
+                                      caller_source: str) -> dict[str, Any]:
+        """Create or replace a standing policy (E6, OD-A6-01). Without
+        `confirm` the backend answers with the proposal and stores nothing."""
+        body = {**fields, "confirm": bool(confirm), "caller_source": caller_source}
+        return await self._call("POST", "/programming/policy", body)
+
+    async def programming_cancel(self, policy_id: str, *, confirm: bool,
+                                 caller_source: str) -> dict[str, Any]:
+        return await self._call("POST", "/programming/policy/cancel",
+                                {"policy_id": policy_id, "confirm": bool(confirm),
+                                 "caller_source": caller_source})
+
+    async def programming_suspend(self, target: str, *, until: str | None = None,
+                                  hours: float | None = None, confirm: bool = False,
+                                  caller_source: str) -> dict[str, Any]:
+        body: dict[str, Any] = {"target": target, "confirm": bool(confirm),
+                                "caller_source": caller_source}
+        if until:
+            body["until"] = until
+        if hours is not None:
+            body["hours"] = hours
+        return await self._call("POST", "/programming/suspend", body)
+
+    async def mix(self, text: str, player: str = "", *, caller_is_admin: bool = False,
+                  caller_source: str = "") -> dict[str, Any]:
         """The listener's words about the MUSIC MIX ("add a Christmas song
         every third song", "make that every other song", "back to
         normal"). The backend reads them (one reader for the panel and
         Assist), applies them to the speaker the DJ is on now unless a
         player is named, and answers with the reply to show or say.
-        `handled: False` means the words were not about the mix."""
+        `handled: False` means the words were not about the mix.
+
+        `caller_is_admin` / `caller_source`: who is asking, as Home Assistant
+        established it (OD-A6-01) -- the backend holds standing programming
+        to an administrator, and an unattributed room voice is never one."""
         body: dict[str, Any] = {"text": text}
         if player:
             body["player"] = player
+        if caller_source:
+            body["caller_is_admin"] = bool(caller_is_admin)
+            body["caller_source"] = caller_source
         return await self._call("POST", "/mix", body, timeout_s=60.0)
+
+    # --- Universal Voice Control V1 (2026-12-07) ---------------------------
+    async def voice_play(self, text: str, queue_id: str = "", *,
+                         strict: bool = False) -> dict[str, Any]:
+        """POST /voice/play: play what the words name NOW (an artist, a
+        song, a genre, a mood, "more like this"). strict: only when the
+        words read as play-now, else {handled: false}."""
+        return await self._call("POST", "/voice/play",
+                                {"text": text, "queue_id": queue_id, "strict": bool(strict)},
+                                timeout_s=40)
+
+    async def voice_normal(self, queue_id: str = "") -> dict[str, Any]:
+        """POST /voice/normal: "go back to my normal radio"."""
+        return await self._call("POST", "/voice/normal", {"queue_id": queue_id})
+
+    async def voice_stations(self) -> dict[str, Any]:
+        """GET /voice/stations: the account's saved service stations."""
+        return await self._call("GET", "/voice/stations")
 
     async def mix_status(self) -> dict[str, Any]:
         """The active mix on the speaker the DJ is on now, or none (READ)."""
@@ -469,6 +578,11 @@ class RadioServiceClient:
     # --- writes: settings (partial patches; backend validates the merge) --
     async def set_dj_enabled(self, enabled: bool) -> dict[str, Any]:
         return await self._call("PUT", "/settings/dj", {"enabled": bool(enabled)})
+
+    async def set_talk_library_additions(self, on: bool) -> dict[str, Any]:
+        """Opt-in: may Music Knowledge Discovery add artists and albums to
+        the Music Assistant library (settings dj.talk_library_additions)."""
+        return await self._call("PUT", "/settings/dj", {"talk_library_additions": bool(on)})
 
     async def set_dj_speech_enabled(self, on: bool) -> dict[str, Any]:
         return await self._call("PUT", "/settings/dj",
@@ -813,14 +927,17 @@ class RadioServiceClient:
     async def announce_now_cancel(self, request_id: str) -> dict[str, Any]:
         return await self._call("POST", f"/announcements/now/{request_id}/cancel")
 
-    async def announce_request(self, text: str, request_id: str) -> dict[str, Any]:
+    async def announce_request(self, text: str, request_id: str,
+                               delivery: str | None = None) -> dict[str, Any]:
         """The Request Line's typed announcement (POST /announcements/request):
         queued in the backend's announcement scheduler for the speaker the DJ
         is on, behind News and program audio already on its way. Answers its
         status view; a refusal raises RefusedError with the backend's reason.
         The same request_id is the same announcement, also after a restart."""
-        return await self._call("POST", "/announcements/request",
-                                {"text": text, "request_id": request_id})
+        body = {"text": text, "request_id": request_id}
+        if delivery:
+            body["delivery"] = delivery   # "now" | "next"; absent = "now"
+        return await self._call("POST", "/announcements/request", body)
 
     async def announce_request_get(self, occurrence_id: str) -> dict[str, Any]:
         """One typed announcement's status (GET /announcements/request/{id}):

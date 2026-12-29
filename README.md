@@ -39,7 +39,7 @@ service sends them.
 
 > ### ⚠️ This is an Alpha release
 >
-> `0.1.0-alpha.6` — Alpha 5 of ParlorWave Radio, maintenance release.
+> `0.7.0` — a Public Alpha of ParlorWave Radio.
 >
 > It works end to end, and the whole product is here. But it has been run on
 > a small number of installations, the shape of some screens will still
@@ -132,7 +132,14 @@ the same machine; change it only if yours is somewhere else.
 
 ### 4. Install this integration
 
-**With HACS** (recommended if you already use HACS):
+**From the Marketplace** (Home Assistant 2026.11 or newer): ParlorWave Radio is
+a custom repository, and adding one needs the Marketplace's GitHub connection
+(it only reads public information). Connect GitHub when the Marketplace asks,
+add `https://github.com/parlorwave/parlorwave-radio` as a custom repository of
+type **Integration**, then open **ParlorWave Radio**, download it and restart
+Home Assistant.
+
+**With HACS** (Home Assistant 2026.9 and 2026.10):
 
 HACS → **⋮ → Custom repositories** → add
 `https://github.com/parlorwave/parlorwave-radio` with type **Integration**.
@@ -147,12 +154,12 @@ release](https://github.com/parlorwave/parlorwave-radio/releases), copy the
 
 On Home Assistant OS the `config` directory is not on your computer. One way
 to reach it is the **Terminal & SSH** app from the App store: open its web
-terminal and run these lines, which install release `0.1.0-alpha.6`:
+terminal and run these lines, which install release `0.7.0`:
 
 ```
 cd /tmp
-wget https://github.com/parlorwave/parlorwave-radio/releases/download/v0.1.0-alpha.6/parlorwave_radio-0.1.0-alpha.6.zip
-unzip -o parlorwave_radio-0.1.0-alpha.6.zip -d parlorwave_radio-release
+wget https://github.com/parlorwave/parlorwave-radio/releases/download/v0.7.0/parlorwave_radio-0.7.0.zip
+unzip -o parlorwave_radio-0.7.0.zip -d parlorwave_radio-release
 mkdir -p /config/custom_components
 rm -rf /config/custom_components/parlorwave_radio
 cp -r parlorwave_radio-release/custom_components/parlorwave_radio /config/custom_components/
@@ -281,20 +288,28 @@ What a station needs, and what the refusal says when something is missing:
 
 ## Updating
 
-**With HACS:** HACS tells you when a new version is available; download it and
-restart Home Assistant.
+**From the Marketplace** (Home Assistant 2026.11 or newer): a new release
+appears under **Settings → Updates** and on ParlorWave Radio's page in
+**Settings → Marketplace**. Install it and restart Home Assistant. A release
+published as a pre-release is offered only if you turn on ParlorWave Radio's
+**Pre-release** switch (**Settings → Devices & services → Marketplace →
+ParlorWave Radio**; the switch is disabled until you enable it).
 
-**Without HACS:** replace `config/custom_components/parlorwave_radio/` with
+**With HACS** (Home Assistant 2026.9 and 2026.10): HACS tells you when a new
+version is available; download it and restart Home Assistant.
+
+**Without either:** replace `config/custom_components/parlorwave_radio/` with
 the folder from the new release and restart Home Assistant.
 
-**Update the add-on too.** The integration and the add-on are released
-together and share a version number. Home Assistant offers the add-on update
-under **Settings → Apps → ParlorWave Radio**. Keep them on the same
-version: if they differ, **Settings → Repairs** says which versions are
-installed and which one to update. That comparison is made when Home Assistant starts ParlorWave Radio — at a
-restart, or when you reload it under **Settings → Devices & services →
-ParlorWave Radio → ⋮ → Reload**. After updating only the add-on, the notice
-appears or clears at the next restart or reload, not at once.
+**Update the add-on too.** Home Assistant offers the add-on update under
+**Settings → Apps → ParlorWave Radio**. The two pieces do not have to be on
+the same version — a maintenance release may update only one of them — but
+they must be able to work together. If they cannot, **Settings → Repairs**
+says which one to update. That check is made when Home Assistant starts
+ParlorWave Radio — at a restart, or when you reload it under **Settings →
+Devices & services → ParlorWave Radio → ⋮ → Reload**. After updating only the
+add-on, the notice appears or clears at the next restart or reload, not at
+once.
 
 Updating keeps the same device, the same entities and the same settings.
 Some installations may require speaker selection or Music Assistant Flow
@@ -302,6 +317,33 @@ Mode configuration.
 
 Your settings live in the add-on's own data directory, not in the
 integration, so updating the integration never loses them.
+
+### Updating from 0.1.0-alpha.6
+
+Releases now have plain version numbers. The release after 0.1.0-alpha.6 is
+**0.7.0**, and ParlorWave Radio is still a Public Alpha.
+
+- **The integration update may not appear under Settings → Updates.** An
+  installation of 0.1.0-alpha.6 from the Marketplace is recorded under a code
+  such as `6320543` or `54c2597`. Home Assistant reads that code as a version
+  number and decides 0.7.0 is not newer. Open **Settings → Marketplace →
+  ParlorWave Radio** instead: it shows the update. From 0.7.0 on, updates
+  appear under **Settings → Updates** as usual.
+- **Update both pieces**, in either order: the add-on under **Settings → Apps
+  → ParlorWave Radio → Update** ("back up before update" on), and the
+  integration from its Marketplace page. Then restart Home Assistant and
+  reload the ParlorWave Radio page in every open browser tab.
+  - Add-on first: until the integration is updated, **Settings → Repairs**
+    shows "ParlorWave Radio add-on and integration versions differ". That
+    notice comes from 0.1.0-alpha.6 and says to update the integration "in
+    HACS"; on Home Assistant 2026.11 or newer, that is the Marketplace.
+  - Integration first: **Settings → Repairs** shows "Update the ParlorWave
+    Radio add-on" until the add-on is updated and Home Assistant restarted.
+- Existing settings are retained. Two new features start switched off: Voice
+  control through Assist, and adding artists and albums to Music Assistant.
+  Both are in Settings under *Voice control and music knowledge*.
+- Breaks, News and announcements now reach Music Assistant as a sound effect,
+  and announcement wording is read inside DJ breaks. Both are on by default.
 
 ### Updating from 0.1.0-alpha.4
 
@@ -389,7 +431,7 @@ The full list is at the end of this release's entry in the
 | The same on another DJ-enabled speaker | No: the DJ follows one speaker at a time; make that one the Next station speaker | — |
 | A speaker group chosen as the Next station speaker | Yes: the group is followed | Not started on a group: a station plays on one individual speaker |
 | A speaker that belongs to a speaker group | As for any speaker | Only as the Next station speaker |
-| A Music Assistant Endless Mix, Infinite Mix or a provider's radio station | Off; On Air says *DJ & News unavailable for this mix* | — |
+| A Music Assistant Endless Mix, Infinite Mix or a provider's radio station | Yes on Music Assistant 2.11; on 2.10, off, and On Air says *DJ & News unavailable for this mix* | — |
 | The Next station speaker without Music Assistant's Flow Mode | Yes | Refused, with the way to switch Flow Mode on (step 11) |
 
 **A stopped voice is noticed at the next break.** Home Assistant keeps a
@@ -421,11 +463,12 @@ These are Music Assistant settings worth knowing about before you start:
   can refill a queue with old breaks instead of music. Settings warns when it
   happens. Set that player's Autoplay mode to your library or a playlist, or
   switch Autoplay off.
-- **Endless mixes.** On a queue Music Assistant confirms is dynamic (an
-  Endless Mix, an Infinite Mix or a provider's radio station), the DJ and News
-  stay off, and On Air says *DJ & News unavailable for this mix*: Music
-  Assistant would replace your upcoming songs with anything inserted there.
-  To hear the DJ, play an album, a playlist or your own queue.
+- **Endless mixes.** On Music Assistant 2.10, on a queue Music Assistant
+  confirms is dynamic (an Endless Mix, an Infinite Mix or a provider's radio
+  station), the DJ and News stay off, and On Air says *DJ & News unavailable
+  for this mix*: Music Assistant 2.10 would replace your upcoming songs with
+  anything inserted there. Music Assistant 2.11 keeps them, and the DJ and
+  News play there too.
 
 ---
 

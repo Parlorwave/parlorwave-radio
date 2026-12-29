@@ -60,7 +60,11 @@ from custom_components.parlorwave_radio.const import (DOMAIN, PANEL_URL_PATH, SE
 # announcement scheduler, then a read of that one announcement.
 # `voice_select` (Custom Voice Reliability V1, Lab 9d42589 row 5a, ported
 # 11-18) chooses the DJ voice by id through /voices/select.
-WS_COMMANDS = 53
+# 12-07: `music_services` (Settings, read only) and the Now Playing
+# rating's `rating` / `rate` (universal thumbs).
+# 12-21: `music_knowledge` / `music_knowledge_set` (Settings: the opt-in
+# Music Assistant library additions).
+WS_COMMANDS = 60
 
 
 def services(hass):
@@ -76,7 +80,10 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_setup_registers_everything_and_unload_removes_every_service(self):
         self.assertTrue(await self.entries.async_setup(self.entry.entry_id))
         self.assertEqual(services(self.hass), set(SERVICES))
-        self.assertEqual(len(SERVICES), 12)     # + mix (mix directives), + announce_now, announce_now_cancel
+        # + mix (mix directives), + announce_now, announce_now_cancel;
+        # assist_request (voice V1) only while Voice Control is on (opt-in,
+        # Owner 12-21: test_voice_control_option)
+        self.assertEqual(len(SERVICES), 12)
         self.assertEqual(len(self.hass.http.registrations), 1)
         self.assertIn(PANEL_URL_PATH, self.hass.data["frontend_panels"])
         self.assertEqual(len(self.hass.data["_fake_ws_commands"]), WS_COMMANDS)

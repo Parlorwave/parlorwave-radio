@@ -319,6 +319,34 @@ test("the code: ordinary artist playback is ONE method, the station question", (
   }
 });
 
+// ======================================================================
+// conversational words around a station request
+// ======================================================================
+test("modifiers after a station phrase still read as that station, never 'Which station?'", () => {
+  for (const [w, term] of [["play harbour tapes radio again please", "harbour tapes"],
+                           ["start a 90s rock station please", "90s rock"],
+                           ["lanterns radio now, thanks", "lanterns"],
+                           ["Play Quarry Light Radio one more time.", "Quarry Light"]]) {
+    const i = rlIntent(w);
+    assert.equal(i.kind, "station", w);
+    assert.equal(i.term, term, w);
+  }
+  // a word that is the term itself is kept
+  assert.equal(rlIntent("start a please and thank you radio").kind, "station");
+});
+
+test("a saved station the reader starts is its answer; the panel adds nothing", async () => {
+  const started = { handled: true, ok: true, reason: "station_started",
+                    reply: "Starting your Pandora station “Lumen Row Radio”." };
+  for (const w of ["play lumen row radio again please", "lumen row radio on pandora", "Lumen Row Radio"]) {
+    const el = rlPanel({ mix: started });
+    await say(el, w);
+    assert.equal(lastDj(el).text, started.reply, w);
+    assert.equal(el._reqLine.confirm, false, `${w}: no station question`);
+    NOTHING_STARTED(el);
+  }
+});
+
 for (const [name, fn] of tests) {
   try { await fn(); passed++; process.stdout.write(`  ok  ${name}\n`); }
   catch (e) {

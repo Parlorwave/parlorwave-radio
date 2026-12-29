@@ -19,8 +19,9 @@ from pathlib import Path
 
 import harness
 from harness import FakeResponse, FakeTransport, make_hass
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
+from custom_components.parlorwave_radio import ANNOUNCE_NOW_REFUSALS
 from custom_components.parlorwave_radio.const import (DOMAIN, SERVICE_ANNOUNCE_NOW,
                                                       SERVICE_ANNOUNCE_NOW_CANCEL,
                                                       SERVICES)
@@ -111,6 +112,30 @@ class Services(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HomeAssistantError) as cm:
             await self.hass.services.async_call(DOMAIN, SERVICE_ANNOUNCE_NOW, {"text": "Hi."})
         self.assertIn("something_new", str(cm.exception))
+
+    async def test_a_refusal_is_the_callers_to_correct_never_an_internal_error(self):
+        # Lab #455 N2 (12-28): a refusal reached a REST caller as HTTP 500. Every
+        # refusal, the remembered-speaker ones included, is a ServiceValidationError
+        # (400, shown as the caller's to fix), with the same sentence as before.
+        for reason in list(ANNOUNCE_NOW_REFUSALS) + ["something_new"]:
+            await self.start(NowTransport(refuse=reason, status=409))
+            with self.assertRaises(ServiceValidationError, msg=reason) as cm:
+                await self.hass.services.async_call(DOMAIN, SERVICE_ANNOUNCE_NOW, {"text": "Hi."})
+            self.assertEqual(str(cm.exception), ANNOUNCE_NOW_REFUSALS.get(
+                reason, f"Announce now refused: {reason}"))
+            self.assertEqual(len(self.posted()), 1, reason)
+
+    async def test_a_service_that_cannot_answer_is_not_called_the_callers_mistake(self):
+        class Down(NowTransport):
+            async def request(self, method, url, json=None, headers=None, timeout=None):
+                if url.split("?", 1)[0].endswith("/announcements/now") and method == "POST":
+                    return FakeResponse(503, {"detail": "unavailable"})
+                return await super().request(method, url, json=json, headers=headers,
+                                             timeout=timeout)
+        await self.start(Down())
+        with self.assertRaises(HomeAssistantError) as cm:
+            await self.hass.services.async_call(DOMAIN, SERVICE_ANNOUNCE_NOW, {"text": "Hi."})
+        self.assertNotIsInstance(cm.exception, ServiceValidationError)
 
     async def test_a_repeat_of_words_just_aired_says_not_repeated_and_why(self):
         # D7-1: its own request, never the earlier one's `completed`

@@ -6,6 +6,10 @@ class ServiceNotFound(HomeAssistantError):
     pass
 
 
+class ServiceValidationError(HomeAssistantError):
+    """The real core's: the call itself can be corrected by the caller (HTTP 400)."""
+
+
 class Unauthorized(HomeAssistantError):
     """The real core's: a user may not do what was asked."""
 

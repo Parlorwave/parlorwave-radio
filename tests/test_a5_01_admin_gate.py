@@ -34,6 +34,8 @@ NEW = {"services_save", "service_test", "writer_find", "calendar_test",
        "weather_test", "outputs_set", "voice_scope", "voice_announcement_default",
        "voice_collection_rename", "voice_collection_archive",
        "voice_collection_assign", "voice_collection_delete", "voice_shifts"}
+#: v0.7.0 (Owner 12-21): turning Music Assistant library additions on or off
+LIBRARY = {"music_knowledge_set"}
 #: the listener's own: must stay open to every signed-in user
 LISTENER = {"lyrics", "queue", "history", "voices", "station_settings",
             "station_dial", "station_live", "station_live_targets",
@@ -67,7 +69,7 @@ class TheGate(unittest.TestCase):
 
     def test_the_gated_set_is_exactly_these(self):
         g = gates(setup())
-        self.assertEqual({n for n, admin in g.items() if admin}, EARLIER | NEW)
+        self.assertEqual({n for n, admin in g.items() if admin}, EARLIER | NEW | LIBRARY)
 
     def test_listener_commands_stay_open(self):
         g = gates(setup())

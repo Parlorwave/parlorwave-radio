@@ -360,7 +360,7 @@
  },
  "schema": "parlorwave.backend_contract/1",
  "sources": {
-  "backend/music_brain/now_playing.py": "f98337c5e23b4d6d0479c7c5bcb1093506d095d495fbbb78ec60beac2488ad0d",
-  "backend/music_brain/tests/mix_reader_corpus.py": "84115e47f553e53d1748dc84d3fe65c93c26276d2396102752914c29fb93a41d"
+  "backend/music_brain/now_playing.py": "3e1fb3e0f190435008263e9b2a1aee220451b3fcb02691f5c8a8330630de7869",
+  "backend/music_brain/tests/mix_reader_corpus.py": "377057a2b2d764a4c4e353128a9093b55ecdf653a3ae3679498f4a28f9508ff5"
  }
 }

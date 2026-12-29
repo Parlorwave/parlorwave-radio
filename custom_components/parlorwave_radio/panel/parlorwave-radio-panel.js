@@ -730,6 +730,11 @@ const NOTICE_RESUME_MIN_MS = 3000;
 /* A list of ids, defensively: every caller here is handling something a
  * websocket answered, and "no answer yet" must read as an empty list
  * rather than throw inside a render. */
+// The Now Playing rating: re-read while a service is answering, and at most
+// this stale otherwise.
+const RATING_SENDING_MS = 4000;
+const RATING_MAX_AGE_MS = 60000;
+
 function list_of(v) { return Array.isArray(v) ? v.filter(Boolean).map(String) : []; }
 
 /* Whether two allow-lists mean the same thing. Order is not part of the
@@ -825,6 +830,9 @@ const PRIVACY_COPY =
  * script never learns the backend's address and never holds a key. */
 const VOICE_SAMPLE_PATH = "/api/parlorwave_radio/voice_sample";
 const BULLETIN_AUDIO_PATH = "/api/parlorwave_radio/bulletin_audio";
+// Listen Again for a DJ break, the same way: asked by the break's public ref
+// (the id the Air Check and the history rows already carry).
+const BREAK_AUDIO_PATH = "/api/parlorwave_radio/break_audio";
 // Diagnostics Export: the retained DJ diagnostics as a ZIP, through Home
 // Assistant (an administrator view), so the browser never learns the backend.
 const DIAG_EXPORT_PATH = "/api/parlorwave_radio/diagnostics_export";
@@ -1471,6 +1479,10 @@ const RL_NOT_A_TERM = new Set(["a", "an", "the", "my", "new", "some", "station",
 // cancelled first; otherwise the mix reader cancels its own pending request
 // or says there is nothing to cancel; the panel says so too when the reader
 // hands the words back or cannot be reached.
+// Conversational words after a request that change nothing about it ("play
+// 90s rock radio again please"): the station readers below see the words
+// without them (the add-on's listener_actions._MODIFIERS).
+const RL_MODIFIERS = /(?:[,\s]+(?:again|please|pls|now|right now|for me|for us|thanks|thank you|instead|back on|one more time))+$/i;
 const RL_DISMISS_RE = /^(?:never ?mind|nvm|forget (?:about )?it|no thanks|cancel that|nothing)$/;
 const RL_MAX_MSGS = 24;          // the conversation kept (and shown, scrolled)
 const RL_STORE_KEY = "parlorwave_request_line_v2";
@@ -1506,9 +1518,13 @@ function rlNorm(text) {
  * the audience ("tell everyone at 6 that ...", "remind everyone tomorrow to
  * ...", "say ... to everyone at 6"), or the word "schedule". Times INSIDE the
  * words are what is said: "tell everyone the store closes at 9" and "tell
- * everyone Monday is trash day" are announced now, as typed. Scheduling
- * comes in a later update: the reply says so and nothing is created; no
- * calendar is ever touched from here. Quotes are allowed, never required.
+ * everyone Monday is trash day" are announced now, as typed. A scheduled
+ * one (Owner 12-07) is the add-on's to read and the integration's to write
+ * on the announcements calendar: the sentence goes through the mix door
+ * (announce_schedule), which also takes "announce dinner at six tonight" --
+ * a bare thing with a time after it -- and answers `announce_now` for every
+ * sentence whose time is its words. Nothing is written from here. Quotes
+ * are allowed, never required.
  * The lead-in goes; nothing else in the words changes except a capital
  * first letter. Pure: names, sends nothing. */
 const RL_ANNOUNCE_FORMS = [
@@ -1531,8 +1547,31 @@ const RL_SCHEDULED_LEAD = new RegExp(String.raw`^(?:${RL_WHEN})\s*,?\s+(?=(?:ple
 const RL_SCHEDULED_AFTER = new RegExp(String.raw`^(?:(?:${RL_CLOCK}|${RL_DURATION})(?:\W|$)|(?:${RL_DAY})(?:\s+${RL_CLOCK})?\s*(?:[,:]|\s+(?:that|to|about)\b|$))`, "i");
 const RL_SCHEDULED_SAY_TAIL = new RegExp(String.raw`\s+(?:${RL_WHEN})[.!]*$`, "i");
 
+// The urgency modifier (Owner 2026-12-03): "ANNOUNCE NOW ...", "announce
+// right now ...", "tell everyone immediately that ..." interrupt the music;
+// every other form waits for the next break between songs. The modifier is
+// a command word, never spoken. A lone lower-case "now" before "that" is the
+// words themselves ("announce now that the beans are burning"); upper-case
+// NOW is always the command.
+const RL_URGENT_LEAD = /^(right\s+now|immediately|urgently|now)\b\s*[,:!-]?\s*/i;
+function rlUrgency(words, announceForm) {
+  const m = words.match(RL_URGENT_LEAD);
+  if (!m) return { immediate: false, words };
+  const mod = m[1];
+  const rest = words.slice(m[0].length);
+  if (/^now$/i.test(mod)) {
+    if (!announceForm) return { immediate: false, words };
+    if (mod !== "NOW" && /^that\b/i.test(rest) && !/[,:!-]/.test(m[0])) return { immediate: false, words };
+  }
+  return { immediate: true, words: rest.replace(/^(?:that|to)(?:\s+|$)/i, "") };
+}
+
 function rlAnnounce(text) {
   let s = rlNorm(text);
+  // "urgent announcement: ..." / "urgent: announce ..."
+  let urgentLead = false;
+  const ul = s.match(/^urgent(?:\s+announcement)?\s*[,:!-]\s*/i);
+  if (ul) { urgentLead = true; s = s.slice(ul[0].length); if (!/^(?:tell|remind|let|announce|say)\b/i.test(s)) s = "announce " + s; }
   const lead = s.match(/^(?:(?:hey,?\s+)?dj\s*[,:!]?\s+)?((?:please|can you|could you|would you)\s+)?/i);
   const asked = !!(lead && lead[1]);
   s = s.slice(lead ? lead[0].length : 0).trim();
@@ -1543,6 +1582,7 @@ function rlAnnounce(text) {
   let timed = !!leadTime || /^schedule\b/i.test(s);
   if (leadTime) s = s.slice(leadTime[0].length).replace(/^please\s+/i, "");
   let words = null;
+  let immediate = false, announceForm = false;
   const say = s.match(RL_ANNOUNCE_SAY);
   if (say) {
     words = say[1] + (say[2] || "");
@@ -1554,7 +1594,11 @@ function rlAnnounce(text) {
     } else {
       for (const re of RL_ANNOUNCE_FORMS) {
         const m = s.match(re);
-        if (m) { words = m[1]; break; }
+        if (m) { words = m[1]; announceForm = re === RL_ANNOUNCE_FORMS[3]; break; }
+      }
+      if (words !== null) {
+        const u = rlUrgency(words.trim(), announceForm);
+        immediate = u.immediate; words = u.words;
       }
       // "tell everyone at 6 that ...": the regex above kept the time in the
       // words; a time straight after the audience is the delivery time
@@ -1568,14 +1612,19 @@ function rlAnnounce(text) {
     return null;
   }
   words = words.trim();
-  if (timed) return { kind: "announce", message: words, timed: true };
-  if (/^(?:that|to|about)$/i.test(words) || /^[.!?,:\s]*$/.test(words)) return { kind: "announce", message: "", timed: false };
+  immediate = immediate || urgentLead;
+  if (timed) return { kind: "announce", message: words, timed: true, immediate };
+  if (/^(?:that|to|about)$/i.test(words) || /^[.!?,:\s]*$/.test(words)) return { kind: "announce", message: "", timed: false, immediate };
   const whole = words.match(/^"(.+)"([.!?]*)$/) || words.match(/^'(.+)'([.!?]*)$/);
   if (whole) words = whole[1].trim() + (/[.!?]$/.test(whole[1].trim()) ? "" : whole[2]);
   else words = words.replace(/"([^"]*)"/g, "$1");
   const message = words.charAt(0).toUpperCase() + words.slice(1);
-  return { kind: "announce", message, timed: false };
+  return { kind: "announce", message, timed: false, immediate };
 }
+
+// Any time word at all: such an announcement is the add-on's to read first
+// (it may be a scheduled one); one with none goes out as it always has.
+const RL_TIMEISH = /\b(?:at|around|by)\s+(?:\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|noon|midnight|half|quarter)\b|\b\d{1,2}(?::\d{2})?\s*(?:am|pm|a\.m\.|p\.m\.)|\b\d{1,2}:\d{2}\b|\b(?:tonight|tonite|tomorrow|today|noon|midnight|every|each|daily|nightly|weekdays?|weeknights?|weekends?)\b|\bin\s+(?:\d+|an?|half|one|two|three|four|five|ten|fifteen|twenty|thirty)\b|\b(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b/i;
 
 // Following an announcement to its outcome: one read every two seconds,
 // until it ends -- it may wait up to ten minutes behind the News, the DJ or
@@ -1584,16 +1633,26 @@ const RL_ANNOUNCE_POLL_MS = 2000;
 const RL_ANNOUNCE_WATCH_MS = 13 * 60 * 1000;
 // The add-on's phases: still under way, and how each wait is said.
 const RL_ANNOUNCE_LIVE = new Set(["queued", "sending"]);
+// How a blocked line is said while it waits. None of these promises a time
+// it cannot keep, and none says "now".
 const RL_ANNOUNCE_WAITING = {
-  news_ahead: "It's waiting for the news to finish, then it plays.",
-  break_ahead: "It's waiting for the DJ to finish, then it plays.",
-  announcement_ahead: "It's waiting for the announcement ahead of it, then it plays.",
-  queue_incompatible: "It's waiting: Music Assistant's Endless Mix can't carry announcements. "
-    + "Start an album, a playlist or a station within ten minutes and it plays then.",
-  dynamic_queue_unverified: "It's waiting: an announcement can't safely pause Music Assistant's Endless Mix yet. "
-    + "Start an album, a playlist or a station within ten minutes and it plays then.",
-  news_check_failed: "It's waiting: I can't tell yet whether the news is on.",
-  rows_unreadable: "It's waiting: I can't tell yet whether the DJ is on.",
+  news_ahead: "You're up right after the news.",
+  break_ahead: "You're up as soon as this break finishes.",
+  announcement_ahead: "You're up right after the announcement on air.",
+  queue_incompatible: "Waiting on the Endless Mix, which can't carry announcements. "
+    + "Start an album, playlist or station within ten minutes and it goes out.",
+  dynamic_queue_unverified: "Waiting on the Endless Mix; I can't safely pause it yet. "
+    + "Start an album, playlist or station within ten minutes and it goes out.",
+  news_check_failed: "Holding for a moment: I can't tell yet whether the news is on.",
+  rows_unreadable: "Holding for a moment: I can't tell yet whether the DJ is on.",
+};
+// What each `plan` (a newer add-on sends it while a line is live) says.
+const RL_ANNOUNCE_PLAN = {
+  on_air_now: "Going on air now!",
+  after_speech: "You're up as soon as this break finishes.",
+  dj_break: "I'll work that into my next break.",
+  song_boundary: "I'll play that between songs.",
+  after_news: "That'll go out right after the news.",
 };
 
 function rlIntent(text) {
@@ -1627,10 +1686,11 @@ function rlIntent(text) {
   if (/^(?:stop|end|turn off|cancel) (?:the |this |my )?(?:station|radio)$/.test(t)) {
     return { kind: "station_stop" };
   }
-  const st = q.match(/^(?:please )?(?:start|make|create|build|play|put on|tune (?:in )?to|switch to|change (?:the station )?to|give me)\s+(?:a |an |the |some |my )?(.+?)\s+(?:station|radio)$/i)
-    || q.match(/^(?:please )?(?:start|make|create|build|play|put on)\s+(?:a |an |the )?(?:station|radio)\s+(?:of|for|with|playing|based on)\s+(.+)$/i)
-    || q.match(/^(?:change|switch) (?:the )?(?:station|radio) to\s+(.+)$/i)
-    || q.match(/^(?!(?:start|stop|end|make|play|a|an|the|my|new)\b)(.+?)\s+(?:station|radio)$/i);
+  const qs = q.replace(RL_MODIFIERS, "").trim() || q;
+  const st = qs.match(/^(?:please )?(?:start|make|create|build|play|put on|tune (?:in )?to|switch to|change (?:the station )?to|give me)\s+(?:a |an |the |some |my )?(.+?)\s+(?:station|radio)$/i)
+    || qs.match(/^(?:please )?(?:start|make|create|build|play|put on)\s+(?:a |an |the )?(?:station|radio)\s+(?:of|for|with|playing|based on)\s+(.+)$/i)
+    || qs.match(/^(?:change|switch) (?:the )?(?:station|radio) to\s+(.+)$/i)
+    || qs.match(/^(?!(?:start|stop|end|make|play|a|an|the|my|new)\b)(.+?)\s+(?:station|radio)$/i);
   if (st) {
     const term = st[1].replace(/^["']|["']$/g, "").trim();
     if (term && term.length <= 40 && !RL_GENERIC.has(term.toLowerCase())
@@ -1840,6 +1900,8 @@ const PANEL_STYLE = `
         .track-sub { color:var(--pw-muted); font-size:1.05em; margin-bottom:16px; overflow-wrap:anywhere;
                transition:color 700ms ease; }
         .track-album { color:var(--pw-dim); }
+        .track-service { color:var(--pw-dim); font-size:.85em; }
+        .np-source { color:var(--pw-dim); font-size:.85em; margin:-10px 0 14px; overflow-wrap:anywhere; }
         .progress { display:flex; align-items:center; gap:12px; margin:0 0 14px; }
         .progress-bar { flex:1; height:4px; border-radius:3px; overflow:hidden; background:rgba(255,255,255,.12); }
         #progress-fill { height:100%; background:var(--pw-accent); transition:width 1s linear, background 700ms ease; }
@@ -1864,7 +1926,18 @@ const PANEL_STYLE = `
                   color:var(--pw-accent); text-decoration:underline;
                   text-underline-offset:2px; transition:color 700ms ease; }
         .inlink:hover { color:var(--pw-text); }
-        .stage-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+        .stage-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:18px; }
+        /* The rating sits at the right end of the control row and wraps
+           with it; the chosen thumb is filled, not only recoloured. */
+        .np-rate { display:flex; gap:6px; align-items:center; margin-left:auto; }
+        .np-rate .icon.on { background:var(--pw-accent); color:var(--pw-bg, #111);
+                            box-shadow:0 0 0 1px var(--pw-accent); }
+        .np-rate .icon.sending { opacity:.7; }
+        /* passed to the service, which never confirms it: outlined, not
+           filled -- the listener's rating, not a delivered one */
+        .np-rate .icon.on.unconfirmed { background:transparent; color:var(--pw-accent);
+                                        box-shadow:inset 0 0 0 2px var(--pw-accent); }
+        .np-rate .icon:disabled { opacity:.32; cursor:not-allowed; }
         /* The transport cluster sits with the record it controls. A
            disabled control stays VISIBLE and keeps its tooltip -- the
            reason a button cannot be pressed is information. */
@@ -2543,6 +2616,9 @@ const PANEL_STYLE = `
            as in words, so the card cannot be mistaken for history */
         .lastbreak-when.onair { color:var(--pw-accent); font-weight:600; }
         .lastbreak.live blockquote.said { border-left-width:3px; }
+        /* the whole script, however long (12-08): a long break scrolls
+           inside the card instead of being cut */
+        .lastbreak blockquote.said { max-height:16em; overflow-y:auto; overscroll-behavior:contain; }
         .lastbreak-topics { color:var(--pw-dim); font-size:.82em; margin-top:8px; }
         blockquote.said { margin:0; padding:2px 0 2px 16px; border-left:2px solid var(--pw-accent);
                 font-size:1.12em; line-height:1.55; color:var(--pw-text); font-style:italic;
@@ -3219,6 +3295,41 @@ const PANEL_STYLE = `
                 font-weight:500; text-decoration:none; }
         .prog-act .inlink:hover { background:rgba(255,255,255,.13); color:var(--pw-text); }
         .prog-more { grid-column:2 / -1; padding:4px 0 2px; }
+        /* What's planned: lists of rows, and every line may wrap. A row's own
+           controls (Rest tonight, Resume, Cancel) sit under its text and wrap,
+           so nothing is ever wider than the card on a phone */
+        .ag-card .qhead:first-of-type { margin-top:0; }
+        .ag-list { display:flex; flex-direction:column; }
+        .ag-row { display:grid; grid-template-columns:28px minmax(0, 1fr); gap:0 12px;
+                padding:9px 0; border-bottom:1px solid var(--pw-line); }
+        .ag-list .ag-row:last-child { border-bottom:none; }
+        .ag-icon { display:flex; padding-top:2px; color:var(--pw-dim); }
+        .ag-body { min-width:0; overflow-wrap:anywhere; }
+        .ag-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 10px; }
+        .ag-title { font-weight:500; }
+        .ag-kind { color:var(--pw-dim); font-size:.72em; text-transform:uppercase; letter-spacing:.1em; }
+        .ag-said { margin-top:2px; color:var(--pw-muted); font-size:.9em; line-height:1.5; }
+        .ag-when, .ag-note { margin-top:2px; color:var(--pw-dim); font-size:.86em; line-height:1.5; }
+        .ag-note.ag-src.held { color:var(--pw-muted); font-style:italic; }
+        .ag-source { color:var(--pw-dim); font-size:.86em; margin:-4px 0 10px; }
+        .ag-row.ag-past .ag-title { color:var(--pw-muted); font-weight:400; }
+        .ag-calm { color:var(--pw-dim); font-size:.92em; line-height:1.5; }
+        .ag-warn { color:var(--pw-muted); font-size:.86em; line-height:1.5; margin-bottom:8px;
+                overflow-wrap:anywhere; }
+        .ag-acts { display:flex; flex-wrap:wrap; gap:6px; margin-top:7px; }
+        .ag-acts button, .ag-ask button, .ag-foot button { max-width:100%; white-space:normal; }
+        .ag-ask { box-sizing:border-box; max-width:100%; margin-top:8px; padding:10px 12px;
+                border-radius:12px; background:var(--pw-surface); border:1px solid var(--pw-accent);
+                display:flex; flex-direction:column; gap:6px; }
+        .ag-ask:focus-visible, .ag-msg:focus-visible { outline:2px solid var(--pw-accent); outline-offset:2px; }
+        .ag-ask-text { color:var(--pw-muted); font-size:.9em; line-height:1.5; overflow-wrap:anywhere; }
+        .ag-ask .row { margin-top:0; }
+        .ag-ask .ag-edit { width:100%; max-width:100%; box-sizing:border-box; }
+        .ag-msg { margin:0 0 10px; }
+        .ag-foot { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; margin-top:12px;
+                padding-top:12px; border-top:1px solid var(--pw-line); }
+        .ag-foot .hint { flex:1 1 180px; min-width:0; margin-top:0; overflow-wrap:anywhere; }
+        .ag-foot .ag-ask { flex:1 1 100%; margin-top:0; }
         .prog-more .controls { border-top:1px solid var(--pw-line); }
         .prog-more .qhead { margin-top:12px; }
         /* Advanced: closed by default, its state kept on the component */
@@ -3889,6 +4000,9 @@ const PANEL_STYLE = `
         .diag-more { display:flex; justify-content:center; margin-top:12px; }
         .lastbreak-inspect { margin-top:8px; font-size:.82em; text-align:right; }
         .hinspect { font-size:.76em; margin-top:4px; }
+        .lastbreak-listen { margin-top:10px; }
+        .hlisten { margin-top:6px; }
+        .hist-playing { margin-left:8px; font-size:12px; opacity:.75; }
         @media (max-width: 900px) {
           .diag-scripts { grid-template-columns:minmax(0,1fr); }
           .diag-steps { grid-template-columns:repeat(2, minmax(0,1fr)); }
@@ -4056,6 +4170,15 @@ class ParlorwaveRadioPanel extends HTMLElement {
     // _releaseMic for everything that clears it.
     this._mic = null;
     this._takeAudio = null;           // listening back to a take, or null
+    // The one local preview player (a voice preview, a saved recording, a
+    // bulletin or a DJ break heard again): starting another stops it. See
+    // _playPreview.
+    this._previewAudio = null;
+    this._previewUrl = null;          // its object URL, released with it
+    this._previewDone = null;         // told once when that sound lets go
+    // Listen again for DJ breaks: the ref being fetched, and the refs a
+    // press found gone (with the words to show there). See _listenBreak.
+    this._breakListen = { busy: null, playing: null, gone: {} };
     this._previewText = null;         // the owner's preview line (survives re-renders); null = untouched
     this._confirmDelete = null;       // voice_id awaiting a confirmed delete
     // Voice Library: the "Saved recordings" section (its own listing,
@@ -4128,6 +4251,11 @@ class ParlorwaveRadioPanel extends HTMLElement {
     this._stNameOpen = false;         // the station-name sheet under the plate
     this._stAdvOpen = false;          // Station's Advanced fold
     this._annOpen = false;            // the Announcements row's Options
+    this._agenda = null;              // { at, data } from parlorwave_radio/programming
+    // What's planned, its controls: the one call that is out ({ group, id }),
+    // the one question on show ({ group, id, action, local | text }) and the
+    // last answer ({ tone, text }). See _agendaSend.
+    this._agendaAct = { busy: null, ask: null, said: null, edit: null };
     this._deckPlateFit = null;        // { key, name, fit } for the deck's plate
     this._pointerHeld = false;        // a press is in flight
     this._outputMode = false;         // right knob browse/confirm speaker mode
@@ -4420,6 +4548,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
   get _sameArtistFreq() { return this._ent("same_artist_frequency"); }
   get _weather() { return this._ent("content_weather"); }
   get _calendar() { return this._ent("content_calendar"); }
+  get _seasonal() { return this._ent("content_seasonal"); }
   get _news() { return this._ent("content_news"); }
   get _musicFacts() { return this._ent("music_facts"); }
   get _announceNow() { return this._ent("announce_now"); }
@@ -4777,6 +4906,11 @@ class ParlorwaveRadioPanel extends HTMLElement {
     // when somebody saves them, not on a clock, and a screen nobody is
     // looking at should cost nothing.
     if (this._view === "settings" && !this._services) this._fetchServices();
+    // Music services (Pandora through Music Assistant): on the same once-
+    // per-visit rule; they change in Music Assistant, not here.
+    if (this._view === "settings" && !this._musicSvc) this._fetchMusicServices();
+    // Music knowledge's opt-in library additions: the same once-per-visit rule.
+    if (this._view === "settings" && !this._knowledge) this._fetchKnowledge();
     if (this._view === "settings" && !this._speakersDirty) {
       if (!this._speakers || Date.now() - this._speakers.at > SETTINGS_MAX_AGE_MS) {
         this._fetchSpeakers();
@@ -4805,6 +4939,13 @@ class ParlorwaveRadioPanel extends HTMLElement {
         this._fetchAnnouncements();
       }
     }
+    // What's planned is live state on the same screen and the same rule:
+    // read when Station opens, then on the age check; never by a render.
+    if (this._view === "station") {
+      if (!this._agenda || Date.now() - (this._agenda.at || 0) > SETTINGS_MAX_AGE_MS) {
+        this._fetchAgenda();
+      }
+    }
     // Dial Stations: configuration, re-read only while nobody is editing
     // one -- a refresh must never replace a preset being typed.
     if (this._view === "station" && !this._dialEdit) {
@@ -4824,6 +4965,15 @@ class ParlorwaveRadioPanel extends HTMLElement {
     // On Air reads both as well: the right knob's Dial browses the saved
     // stations and aims at the backend's dial_target. Same age rule; never
     // while a Dial start is with the backend (it re-reads when it lands).
+    // The rating of the song on show: read when the song changes, again
+    // while a service is still answering, and otherwise once a minute.
+    if (this._view === "onair") {
+      const rk = this._ratingKey();
+      const r = this._rating;
+      if (rk && !(r && r.loading) && (!r || r.key !== rk
+          || (r.data && r.data.service_status === "sending" && Date.now() - r.at > RATING_SENDING_MS)
+          || Date.now() - r.at > RATING_MAX_AGE_MS)) this._fetchRating(rk);
+    }
     if (this._view === "onair" && !this._stationBusy) {
       if (!this._dialEdit && (!this._dial
           || Date.now() - (this._dial.at || 0) > SETTINGS_MAX_AGE_MS)) {
@@ -5102,6 +5252,223 @@ class ParlorwaveRadioPanel extends HTMLElement {
       this._announcements = { at: Date.now(), data: null, error: true };
     }
     this._render();
+  }
+
+  /* What's planned (Station tab): ONE read call answers the whole card
+   * (its controls are a second command, see _agendaSend). A failure is
+   * recorded as a failure and the card is then not drawn at all: an older
+   * ParlorWave Radio service has no agenda to give, and an empty card
+   * would read as "nothing is planned".
+   *
+   * `again` is the read after a control was answered: if a read is already
+   * out, its answer may be from before the change, so one more is made
+   * when it lands rather than this one being dropped. */
+  async _fetchAgenda(again) {
+    if (this._agenda && this._agenda.loading) {
+      if (again) this._agenda.again = true;
+      return;
+    }
+    this._agenda = Object.assign({}, this._agenda, { loading: true });
+    let next;
+    try {
+      const data = await this._ws("parlorwave_radio/programming");
+      next = { at: Date.now(), data };
+    } catch (e) {
+      next = { at: Date.now(), data: null, error: true };
+    }
+    const more = !!(this._agenda && this._agenda.again);
+    this._agenda = next;
+    this._agendaPrune();
+    this._render();
+    if (more) this._fetchAgenda();
+  }
+
+  /* --- What's planned: Rest / Resume / Cancel / Back to normal -------------
+   * The agenda says which actions each entry offers (`actions`); the card
+   * draws a button for each and sends ONE command for a press,
+   * parlorwave_radio/programming_act. The service decides everything: a
+   * refusal is an ordinary answer whose sentence is shown as it came, and
+   * an action that needs a second look comes back as a proposal, which is
+   * shown with Confirm / Keep it and sent again with confirm only on
+   * Confirm. One call is out at a time; while it is, no control on the card
+   * can be pressed. */
+  _agendaAdmin() {
+    const u = this._hass && this._hass.user;
+    return !!(u && u.is_admin);
+  }
+
+  /* The actions this person is offered on one entry: only the words the
+   * card knows, each once, an administrator's only for an administrator.
+   * Edit is an announcement's only (its words). An older service sends no
+   * `actions`: none. */
+  _agendaOffered(e) {
+    if (!e || typeof e.id !== "string" || !e.id) return [];
+    const admin = this._agendaAdmin();
+    const seen = new Set();
+    return (Array.isArray(e.actions) ? e.actions : []).filter((a) => {
+      const word = a && typeof a.action === "string" ? a.action : "";
+      if (!["rest", "resume", "cancel", "edit"].includes(word) || seen.has(word)) return false;
+      // an announcement: cancel and edit only; edit: an announcement's only
+      if (e.kind === "announcement" ? !["cancel", "edit"].includes(word) : word === "edit") return false;
+      if (a.admin && !admin) return false;
+      seen.add(word);
+      return true;
+    });
+  }
+
+  _agendaEntry(group, id) {
+    const d = this._agenda && this._agenda.data;
+    const list = d && Object.prototype.hasOwnProperty.call(d, group) && Array.isArray(d[group]) ? d[group] : [];
+    return list.find((e) => e && e.id === id) || null;
+  }
+
+  /* Back to normal rests standing programming, so it is offered only while
+   * some standing programming is on. */
+  _agendaCanRestAll(d) {
+    return !!(d && Array.isArray(d.on_now) && d.on_now.some((e) => e && e.kind === "standing"));
+  }
+
+  /* A question whose row has gone, or no longer offers the action, is
+   * dropped rather than left to reappear beside something else. */
+  _agendaPrune() {
+    const st = this._agendaAct;
+    if (st.edit && !this._agendaOffered(this._agendaEntry(st.edit.group, st.edit.id))
+      .some((x) => x.action === "edit")) st.edit = null;
+    const a = st.ask;
+    if (!a) return;
+    if (a.id === "*") {
+      if (!this._agendaCanRestAll(this._agenda && this._agenda.data)) st.ask = null;
+      return;
+    }
+    const e = this._agendaEntry(a.group, a.id);
+    if (!this._agendaOffered(e).some((x) => x.action === a.action)) st.ask = null;
+  }
+
+  /* A press on a row's button. What is sent is looked up in the agenda in
+   * memory, never read back from the page. A plain cancel the service does
+   * not ask about is asked about once here, in the card. */
+  _agendaPress(group, id, action) {
+    const st = this._agendaAct;
+    if (st.busy) return;
+    const entry = this._agendaEntry(group, id);
+    const offer = this._agendaOffered(entry).find((a) => a.action === action);
+    if (!offer) return;
+    if (action === "edit") {
+      st.ask = null;
+      st.edit = { group, id, text: String(entry.title || "") };
+      this._focusNext = { id: "ag-edit-text" };
+      this._render();
+      return;
+    }
+    if (action === "cancel" && offer.confirm !== true) {
+      st.ask = { group, id, action, local: true };
+      this._focusNext = { f: "ag-ask" };
+      this._render();
+      return;
+    }
+    this._agendaSend(group, id, action, false);
+  }
+
+  _agendaAnswer(yes) {
+    const st = this._agendaAct;
+    const a = st.ask;
+    if (!a || st.busy) return;
+    if (yes) { this._agendaSend(a.group, a.id, a.action, !a.local, a.words); return; }
+    st.ask = null;                      // Keep it: nothing is sent
+    this._focusNext = a.id === "*" ? { id: "ag-normal" } : { ag: [a.group, a.id, a.action] };
+    this._render();
+  }
+
+  /* The editor's Save: the words as typed, sent as an edit (unchanged or
+   * empty words send nothing). */
+  _agendaEditSave() {
+    const st = this._agendaAct;
+    const ed = st.edit;
+    if (!ed || st.busy) return;
+    const words = String(ed.text || "").trim();
+    const entry = this._agendaEntry(ed.group, ed.id);
+    if (!words || !entry || words === String(entry.title || "").trim()) {
+      st.edit = null;
+      this._focusNext = { ag: [ed.group, ed.id, "edit"] };
+      this._render();
+      return;
+    }
+    this._agendaSend(ed.group, ed.id, "edit", false, words);
+  }
+
+  async _agendaSend(group, id, action, confirm, words) {
+    const st = this._agendaAct;
+    if (st.busy) return;
+    st.busy = { group, id };
+    st.ask = null;
+    st.said = null;
+    st.edit = null;
+    this._render();
+    let r = null;
+    let failed = false;
+    const text = action === "edit" && typeof words === "string" && words ? { text: words } : {};
+    try {
+      r = await this._ws("parlorwave_radio/programming_act",
+                         Object.assign({ entry_id: id, action }, text, confirm ? { confirm: true } : {}));
+    } catch (e) {
+      failed = true;
+    }
+    st.busy = null;
+    const here = this._view === "station";
+    if (failed || !r || typeof r !== "object") {
+      st.said = { tone: "err", text: "That didn't go through. Nothing changed." };
+      if (here) this._focusNext = { f: "ag-said" };
+      this._render();
+      return;
+    }
+    if (r.ok === true && r.proposal === true && r.stored !== true && !confirm) {
+      st.ask = { group, id, action, words: text.text,
+                 text: String(r.message || "") || "Nothing changes until it is confirmed." };
+      if (here) this._focusNext = { f: "ag-ask" };
+      this._render();
+      return;
+    }
+    const ok = r.ok === true;
+    st.said = { tone: ok ? "ok" : "warn",
+                text: String(r.message || "") || (ok ? "Done." : "That was not changed.") };
+    if (here) this._focusNext = { f: "ag-said" };
+    this._render();
+    this._fetchAgenda(true);
+  }
+
+  /* A press on a waiting question's answer: the answer is looked up in the
+   * agenda in memory (never read back from the page) and said to the
+   * Request Line as typing it would be. The reply is said in the card and
+   * the agenda is read again. */
+  async _agendaSay(i, j) {
+    const st = this._agendaAct;
+    if (st.busy) return;
+    const x = this._agendaPending(this._agenda && this._agenda.data)[i];
+    const c = x && x.door === "panel" && Array.isArray(x.choices) ? x.choices[j] : null;
+    if (!c || typeof c.say !== "string" || !c.say) return;
+    st.busy = { group: "pending", id: String(i) };
+    st.ask = null;
+    st.said = null;
+    this._render();
+    let m = null;
+    let failed = false;
+    try {
+      m = await this._ws("parlorwave_radio/mix", { text: c.say });
+    } catch (e) {
+      failed = true;
+    }
+    st.busy = null;
+    if (failed || !m || typeof m !== "object") {
+      st.said = { tone: "err", text: "That didn't go through. Nothing changed." };
+    } else if (!m.handled) {
+      st.said = { tone: "warn", text: "That question had already closed, so nothing changed." };
+    } else {
+      st.said = { tone: m.ok ? "ok" : "warn",
+                  text: String(m.reply || "") || (m.ok ? "Done." : "That was not changed.") };
+    }
+    if (this._view === "station") this._focusNext = { f: "ag-said" };
+    this._render();
+    this._fetchAgenda(true);
   }
 
   async _saveAnnouncementsSetting(patch) {
@@ -5623,8 +5990,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
-      audio.addEventListener("ended", () => URL.revokeObjectURL(url));
-      await audio.play();
+      await this._playPreview(audio, url);
       this._playing = token;
     } catch (e) {
       this._listenError = String((e && e.message) || e);
@@ -5635,6 +6001,74 @@ class ParlorwaveRadioPanel extends HTMLElement {
       this._busy = null;
       this._render();
     }
+  }
+
+  /* LISTEN AGAIN, FOR A DJ BREAK. The same promise as the bulletin's: the
+   * break's ORIGINAL recording, fetched through Home Assistant and played
+   * in this browser on the one local preview player. Nothing is written
+   * again, spoken again or sent to a speaker, the music in the house is
+   * not touched, and asking leaves no mark on what aired or on whether an
+   * announcement was delivered.
+   *
+   * A recording is kept for about a day. Whether one is still there is the
+   * backend's answer (the row's audio_available, the card's
+   * last_break_audio); when it has gone between that answer and the press,
+   * the refusal is shown on the row and the button is not offered again. */
+  async _listenBreak(id) {
+    const st = this._breakListen;
+    if (!id || st.busy === id) return;
+    // The same button, while its break is playing here, stops it. Local
+    // only, like the playing: nothing is asked of the backend.
+    if (st.playing === id) { this._stopPreview(); return; }
+    st.busy = id;
+    delete st.gone[id];
+    this._render();
+    try {
+      const send = async () => fetch(
+        `${BREAK_AUDIO_PATH}?id=${encodeURIComponent(id)}`,
+        { headers: await this._authHeaders() });
+      let resp = await send();
+      if (resp.status === 401 && this._authRetry()) resp = await send();
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => ({}));
+        throw new Error(body.message || "That recording is no longer available.");
+      }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      st.playing = id;
+      await this._playPreview(new Audio(url), url, () => {
+        if (st.playing === id) { st.playing = null; this._render(); }
+      });
+    } catch (e) {
+      if (st.playing === id) st.playing = null;
+      st.gone[id] = String((e && e.message) || e);
+      // The row said it could be played and it cannot: read the list again,
+      // so it stops offering what is no longer there.
+      if (this._historyOpen) this._fetchHistory();
+    } finally {
+      if (st.busy === id) st.busy = null;
+      this._render();
+    }
+  }
+
+  /* The Listen again control for one aired break, or what stands in for
+   * it. `available` is the backend's word. A break with no recording gets
+   * NO control (most of a long history has none, and a column of "no
+   * longer available" would say nothing); the words appear only where a
+   * press just found the recording gone. */
+  _breakListenControl(id, available) {
+    if (!id) return "";
+    const st = this._breakListen;
+    if (st.gone[id]) return `<span class="hist-gone" role="status">${this._esc(st.gone[id])}</span>`;
+    if (!available) return "";
+    const busy = st.busy === id;
+    if (st.playing === id && !busy) {
+      return `<button class="ghost small on" data-break-listen="${this._esc(id)}"
+              aria-pressed="true" aria-label="Stop listening to this break">Stop</button>
+              <span class="hist-playing" role="status">Playing here only</span>`;
+    }
+    return `<button class="ghost small" data-break-listen="${this._esc(id)}"
+              ${busy ? "disabled" : ""}>${busy ? "Loading…" : "Listen again"}</button>`;
   }
 
   /* THE TWO OPTIONAL SERVICES.
@@ -5691,6 +6125,136 @@ class ParlorwaveRadioPanel extends HTMLElement {
     // happened to render.
     const save = this.shadowRoot && this.shadowRoot.getElementById("svc-save");
     if (save && this._busy !== "svc_save") save.disabled = false;
+  }
+
+  async _fetchKnowledge() {
+    this._knowledge = { loading: true };
+    try {
+      this._knowledge = await this._ws("parlorwave_radio/music_knowledge");
+    } catch (e) {
+      // An older add-on has no such setting: the switch is not drawn.
+      this._knowledge = { ok: false };
+    }
+    this._render();
+  }
+
+  /* VOICE CONTROL AND MUSIC KNOWLEDGE (Owner 2026-12-21). Two opt-in
+   * switches, each saved when pressed, each saying in plain words what it
+   * changes. Voice Control is the integration's own option (the Assist
+   * sentence trigger, the Assist tool and the assist_request service come
+   * and go together); library additions are the add-on's setting. Both are
+   * off on a clean install and after an upgrade. */
+  _renderAssistAndKnowledge() {
+    const d = this._sources && this._sources.data;
+    const vc = d && d.ok ? d.voice_control : null;
+    const k = this._knowledge && this._knowledge.ok ? this._knowledge : null;
+    if (!vc && !k) return "";
+    const locked = this._srcReadOnly();
+    const pill = (id, label, on, busy) => `
+      <button class="pill ${on ? "on" : ""}" id="${id}" type="button" aria-label="${label}"
+              aria-pressed="${on ? "true" : "false"}" ${busy || locked ? "disabled" : ""}>${on ? "On" : "Off"}</button>`;
+    return `
+      <section class="card assist-set" aria-label="Voice control and music knowledge" tabindex="-1" data-focus="assist">
+        <h2>Voice control and music knowledge</h2>
+        ${vc ? `
+        <div class="set-ctl" data-focus="assist-voice">
+          <div class="set-ctl-text"><div class="label">Voice control through Assist</div>
+            <div class="hint">Off unless you turn it on. When on, ParlorWave answers everyday
+            music phrases said to any Assist voice device in this home before Home Assistant
+            does: “play …”, “skip”, “pause the music”, “turn it up”, “what's playing”,
+            “I love this song”, “stop the DJ for an hour”, “announce …”. Words that are not
+            for ParlorWave go on to Home Assistant as usual. It also offers ParlorWave to
+            Assist's AI conversation agents. Turning it off removes all of this at once.</div></div>
+          ${pill("btn-voice-control", "Voice control through Assist", !!vc.enabled,
+                 this._busy === "assist_save:voice")}
+        </div>` : ""}
+        ${k ? `
+        <div class="set-ctl" data-focus="assist-library">
+          <div class="set-ctl-text"><div class="label">Add artists and albums to Music Assistant</div>
+            <div class="hint">Off unless you turn it on. The DJ talks about an artist from the
+            description Music Assistant keeps in your library, and that works either way. When
+            on, an artist or album about to play from a streaming service that is not in your
+            Music Assistant library yet is added to it (artists and albums only, never songs or
+            playlists), so Music Assistant can look up its description. On a service that lets
+            Music Assistant edit its library, Music Assistant may save the item there too.
+            What was added stays in your library if you turn this off.</div></div>
+          ${pill("btn-library-additions", "Add artists and albums to Music Assistant",
+                 !!k.library_additions, this._busy === "assist_save:library")}
+        </div>` : ""}
+        ${locked ? `<div class="hint">Only a Home Assistant administrator can change these.</div>` : ""}
+      </section>`;
+  }
+
+  async _saveVoiceControl(on) {
+    this._busy = "assist_save:voice"; this._clearNotice(); this._render();
+    try {
+      const data = await this._ws("parlorwave_radio/context_sources_set",
+        { weather: null, calendars: null, voice_control: !!on });
+      this._sources = { at: Date.now(), data };
+      this._setNotice(true, on ? "Saved. Voice control through Assist is on."
+        : "Saved. Voice control through Assist is off, and its phrases are back with Home Assistant.");
+    } catch (e) {
+      this._setNotice(false, "Voice control was not changed.");
+    }
+    this._busy = null;
+    this._render();
+  }
+
+  async _saveLibraryAdditions(on) {
+    this._busy = "assist_save:library"; this._clearNotice(); this._render();
+    try {
+      this._knowledge = await this._ws("parlorwave_radio/music_knowledge_set",
+        { library_additions: !!on });
+      this._setNotice(true, on ? "Saved. New streamed artists and albums may be added to Music Assistant."
+        : "Saved. Nothing new is added to Music Assistant.");
+    } catch (e) {
+      this._setNotice(false, "The setting was not changed.");
+    }
+    this._busy = null;
+    this._render();
+  }
+
+  async _fetchMusicServices() {
+    this._musicSvc = { loading: true };
+    try {
+      this._musicSvc = await this._ws("parlorwave_radio/music_services");
+    } catch (e) {
+      // An older backend has no such call: the row simply is not drawn.
+      this._musicSvc = { ok: false, services: [] };
+    }
+    this._render();
+  }
+
+  /* Music services Music Assistant connects, read only. Drawn only when
+   * one is there: a home without Pandora sees nothing new. The disclosure
+   * is the Owner's (12-07): the integration is unofficial and a paid plan
+   * is recommended; nothing here describes free-tier behaviour. */
+  _renderMusicServices() {
+    const got = this._musicSvc && this._musicSvc.services;
+    const rows = (Array.isArray(got) ? got : []).filter((x) => x && typeof x === "object" && x.domain);
+    if (!rows.length) return "";
+    const one = (x) => {
+      const od = x.on_demand === true ? "Songs and albums on request: available"
+        : x.on_demand === false ? "Songs and albums on request: not on this account"
+        : "Songs and albums on request: found out on first use";
+      const q = x.quality || {};
+      const ql = q.in_use ? `Stream quality: ${this._esc(q.in_use)}${
+        q.high_allowed === false ? " (High is not offered on this account)" : ""}` : "";
+      return `
+        <div class="src-row" data-focus="sources-music-${this._esc(x.domain)}">
+          <div class="src-head">
+            <div class="label">${this._esc(x.display || x.name)}${
+              x.available === false ? ` <span class="spk-tag warn">Unavailable</span>` : ""}</div>
+            <div class="hint">${this._esc(x.disclosure || "")}</div>
+          </div>
+          <div class="src-body">
+            <div class="hint">${od}</div>
+            ${ql ? `<div class="hint">${ql}</div>` : ""}
+            ${x.plan_change_help ? `<div class="hint">${this._esc(x.plan_change_help)}</div>` : ""}
+          </div>
+        </div>`;
+    };
+    return rows.map(one).join("");
   }
 
   async _fetchServices() {
@@ -6513,9 +7077,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       const bytes = Uint8Array.from(atob(out.audio_b64), (c) => c.charCodeAt(0));
       const blob = new Blob([bytes], { type: out.content_type || "audio/wav" });
       const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.addEventListener("ended", () => URL.revokeObjectURL(url));
-      await audio.play();
+      await this._playPreview(new Audio(url), url);
     } catch (e) {
       this._setNotice(false, "Preview failed: " + ((e && e.message) || e));
     }
@@ -6848,6 +7410,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
     const c = this._create;
     if (!c || !c.take) return;
     if (this._takeAudio) { this._stopTake(); this._render(); return; }
+    this._stopPreview(); this._stopAudition();   // one local player at a time
     if (!c.take.url) c.take.url = URL.createObjectURL(c.take.blob);
     const a = new Audio(c.take.url);
     this._takeAudio = a;
@@ -6860,6 +7423,48 @@ class ParlorwaveRadioPanel extends HTMLElement {
     const a = this._takeAudio;
     this._takeAudio = null;
     if (a) { try { a.pause(); } catch (e) { /* gone */ } }
+  }
+
+  /* The one local preview player. A voice preview, a saved recording and a
+   * bulletin heard again each used to hold their own Audio object, so two
+   * could play over each other; a take and an audition still have their
+   * own (they are toggles the Booth draws), and all five stop whatever is
+   * already playing before they start. The object URL is released when
+   * the sound ends or when the next one replaces it. Only ever a local
+   * sound in this browser; nothing here reaches a speaker or a queue. */
+  async _playPreview(audio, url, onDone) {
+    this._stopPreview();
+    this._stopTake();
+    this._stopAudition();
+    this._previewAudio = audio;
+    this._previewUrl = url || null;
+    // Told once when this sound stops being the one playing, however that
+    // happens, so a control that says "Stop" can stop saying it.
+    this._previewDone = typeof onDone === "function" ? onDone : null;
+    // Whoever lets go of the player (the sound ending, a failed play, the
+    // next preview replacing it) releases its URL exactly once.
+    const release = () => {
+      if (this._previewAudio !== audio) return;       // already replaced and released
+      const done = this._previewDone;
+      this._previewAudio = null; this._previewUrl = null; this._previewDone = null;
+      if (url) URL.revokeObjectURL(url);
+      if (done) done();
+    };
+    audio.addEventListener("ended", release);
+    try {
+      await audio.play();
+    } catch (e) {
+      release();
+      throw e;
+    }
+  }
+
+  _stopPreview() {
+    const a = this._previewAudio, url = this._previewUrl, done = this._previewDone;
+    this._previewAudio = null; this._previewUrl = null; this._previewDone = null;
+    if (a) { try { a.pause(); } catch (e) { /* gone */ } }
+    if (url) { try { URL.revokeObjectURL(url); } catch (e) { /* gone */ } }
+    if (done) { try { done(); } catch (e) { /* its screen is gone */ } }
   }
 
   _discardTake() {
@@ -7058,6 +7663,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
     const a = this._create && this._create.audition;
     if (!a || a.state !== "ready" || !a.url) return;
     if (this._auditionAudio) { this._stopAudition(); this._render(); return; }
+    this._stopPreview(); this._stopTake();       // one local player at a time
     const el = new Audio(a.url);
     this._auditionAudio = el;
     el.addEventListener("ended", () => { if (this._auditionAudio === el) { this._auditionAudio = null; this._render(); } });
@@ -7907,6 +8513,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       target_unavailable: "is unavailable",
       target_not_flow_mode: "needs Flow Mode in Music Assistant",
       target_group_not_flow_mode: "needs Flow Mode in Music Assistant",
+      target_queue_dynamic: "is playing a Music Assistant mix",
     }[row.reason];
     return why ? `${who} ${why}` : `${who} cannot take a station`;
   }
@@ -8204,22 +8811,35 @@ class ParlorwaveRadioPanel extends HTMLElement {
     this._render();
   }
 
-  _thumb(action) {
+  /* One press: up or down, or -- on the thumb already chosen -- clear.
+   * The answer is the rating the backend now holds, drawn as given. */
+  async _thumb(action) {
+    const st = this._thumbsState(this._playback().live);
+    if (!st.can || this._busy === "rating") return;
+    const dir = action === "thumbs_up" ? "up" : "down";
+    const want = st.value === dir ? "clear" : dir;
     const p = this._player;
-    const data = {};
-    if (p) {
-      data.artist = p.attributes.media_artist || "";
-      data.title = p.attributes.media_title || "";
-      data.player = p.entity_id;
+    const title = this._track().title || "";
+    const key = this._ratingKey();
+    this._busy = "rating"; this._render();
+    try {
+      const res = await this._ws("parlorwave_radio/rate", Object.assign(
+        { rating: want, title }, p ? { entity_id: p.entity_id } : {}));
+      if (res && res.ok) {
+        this._rating = { key, at: Date.now(), data: Object.assign({}, res, { rateable: true }) };
+      } else {
+        this._setNotice(false, res && res.reason === "song_changed"
+          ? "The song changed before the rating landed; nothing was rated."
+          : "That rating could not be recorded just now.");
+        this._rating = null;      // read again: show what is held
+      }
+    } catch (e) {
+      this._setNotice(false, "That rating could not be recorded just now.");
+      this._rating = null;
+    } finally {
+      this._busy = null;
+      this._render();
     }
-    // Named, not "Done." -- a rating is about one song, and the banner
-    // should say which way it went. A rating the catalog could not take
-    // never reaches here: the service refuses and _svc shows the refusal.
-    const song = data.title ? `\u201c${data.title}\u201d` : "this song";
-    this._svc("parlorwave_radio", action, data, action,
-              action === "thumbs_up"
-                ? `More like ${song}, noted for your station.`
-                : `Fewer like ${song}, noted for your station.`);
   }
 
   _startRadio() { this._svc("parlorwave_radio", "start_radio_from_current", {}, "start_radio"); }
@@ -8903,6 +9523,12 @@ class ParlorwaveRadioPanel extends HTMLElement {
       // artwork URL, and one track can be re-served a new URL; keying on
       // the pair means neither case shows the wrong sleeve.
       uri: (live ? pa.media_content_id : na.uri) || na.uri || null,
+      // What is choosing the music (Music Assistant's queue source) and the
+      // service this song streams from -- the latter only while the card
+      // describes the song on screen.
+      programming: (na.programming && na.programming.label) ? na.programming : null,
+      service: kind === "music" && na.track_service
+        && (!live || !na.title || na.title === pa.media_title) ? na.track_service : null,
     };
   }
 
@@ -9194,6 +9820,26 @@ class ParlorwaveRadioPanel extends HTMLElement {
     } catch (e) { return iso; }
   }
 
+  /* WHEN A HISTORY ROW AIRED. History reaches back past midnight, and a
+   * bare "9:42 PM" on a row from last night reads as tonight. Today's rows
+   * keep the bare time; yesterday's say so; older ones carry their date.
+   * The stamp's own calendar day is compared with this browser's. */
+  _historyWhen(iso, now) {
+    const time = this._localTime(iso);
+    const m = typeof iso === "string" && iso.match(/^(\d{4})-(\d{2})-(\d{2})T/);
+    if (!m) return time;
+    const naive = !iso.includes("+") && !iso.endsWith("Z");
+    const n = now || new Date();
+    const today = new Date(n.getFullYear(), n.getMonth(), n.getDate());
+    let day;
+    if (naive) day = new Date(+m[1], +m[2] - 1, +m[3]);
+    else { const d = new Date(iso); day = new Date(d.getFullYear(), d.getMonth(), d.getDate()); }
+    const days = Math.round((today - day) / 86400000);
+    if (!(days > 0)) return time;
+    if (days === 1) return `Yesterday ${time}`;
+    return `${day.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`;
+  }
+
   // --- Problems & Readiness ---------------------------------------------
   /* THE ONE BANNER, AND IT DIAGNOSES NOTHING.
    *
@@ -9304,7 +9950,8 @@ class ParlorwaveRadioPanel extends HTMLElement {
               ${bs.tone === "setup" || bs.action === "settings" ? `<span class="state-action">· ${this._go("settings", "Open Settings")}</span>` : ""}
             </div>
             <h2 class="track-title">${this._esc(title || (playing ? "" : "Nothing playing"))}</h2>
-            <div class="track-sub">${this._esc(artist || "")}${album ? `<span class="track-album"> · ${this._esc(album)}</span>` : ""}</div>
+            <div class="track-sub">${this._esc(artist || "")}${album ? `<span class="track-album"> · ${this._esc(album)}</span>` : ""}${tr.service ? `<span class="track-service"> · via ${this._esc(tr.service)}</span>` : ""}</div>
+            ${tr.programming ? `<div class="np-source">Music programming: ${this._esc(tr.programming.label)}</div>` : ""}
             ${pr ? `<div class="progress"><div class="progress-bar">
                 <div id="progress-fill" style="width:${(100 * pr.pos / pr.duration).toFixed(2)}%"></div></div>
                 <span id="progress-clock" class="progress-clock">${this._mmss(pr.pos)} / ${this._mmss(pr.duration)}</span></div>` : ""}
@@ -9322,6 +9969,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
                       aria-pressed="${this._drawer === "lyrics"}" aria-label="Lyrics">Lyrics</button>
               <button class="ghost ${this._drawer === "queue" ? "on" : ""}" id="drawer-queue"
                       aria-pressed="${this._drawer === "queue"}" aria-label="Queue">Queue</button>
+              <div class="np-rate" role="group" aria-label="Rate this song">${this._renderThumbs(playing)}</div>
             </div>
             ${this._renderOnAirEndStation()}
           </div>
@@ -9917,36 +10565,60 @@ class ParlorwaveRadioPanel extends HTMLElement {
    * otherwise: with no local catalog there is nothing to write to and
    * nothing that would read it, and it says so on the button rather than
    * disappearing or reporting a success that did not happen. */
-  /* WHAT A THUMB CAN ACTUALLY REACH, asked before it is offered.
+  /* ONE RATING PER SONG, for every source (Owner, 2026-12-07). The backend
+   * (track_ratings) decides what a rating does: a library or catalog song
+   * is drawn a little more often when liked and never picked automatically
+   * when disliked; a Pandora song's thumb goes to Pandora through Music
+   * Assistant. This screen shows the rating the backend HOLDS -- never the
+   * one it asked for -- so a service that refuses is seen to refuse.
+   * Pressing the chosen thumb again clears it. Rating never skips.
    *
-   * Three different reasons a rating has nowhere to go, and they are not
-   * the same sentence:
-   *
-   *   - no local catalog. Taste learning writes a track's standing into
-   *     the local Parlorwave catalog and the station builder reads it
-   *     back. With no catalog there is nothing to write to and nothing
-   *     that would read it.
-   *   - a DJ break or a bulletin is the current item. Program audio is
-   *     not music and has no standing to raise.
-   *   - nothing is playing at all.
-   *
-   * AND THE BACKSTOP IS NOT ON THIS SCREEN. Even with a catalog, the song
-   * playing may not be IN it -- it can come from any provider Music
-   * Assistant serves -- and the panel cannot know that from here. The
-   * service answers how many rows it changed, and the integration turns
-   * zero into a refusal the owner reads, so a thumb that recorded nothing
-   * never shows a green Done. That is the rule the capability check here
-   * cannot enforce on its own.
-   */
-  _thumbsState(playing) {
-    const cat = this._catalog();
-    if (!cat.usable) {
-      // Since alpha.4: with no local catalog -- every
-      // shipped install -- the thumbs have nowhere to record anything, so
-      // they are not drawn at all rather than shown as two buttons that
-      // never work. The reason stays here for anyone reading the code.
-      return { can: false, hide: true, why: "Taste learning needs a local ParlorWave music catalog. Music Assistant does not offer a thumbs capability to use instead." };
+   * What cannot be rated says why, in its own words: program audio is not
+   * music, a stream is not a song, nothing playing is nothing to rate. */
+  _ratingKey() {
+    const tr = this._track();
+    const p = this._player;
+    if (!p || tr.kind !== "music" || !tr.live || !tr.title) return null;
+    return `${p.entity_id}|${tr.title}|${tr.artist || ""}`;
+  }
+
+  async _fetchRating(key) {
+    const p = this._player;
+    this._rating = Object.assign({}, this._rating, { loading: true });
+    let data = null;
+    try {
+      data = await this._ws("parlorwave_radio/rating", p ? { entity_id: p.entity_id } : {});
+    } catch (e) {
+      data = null;               // an older backend: no rating to show
     }
+    this._rating = { key, at: Date.now(), data };
+    this._ratingFailure(data);
+    this._render();
+  }
+
+  /* A service that did not take a thumb, or one that never confirms it:
+   * said once, by song. */
+  _ratingFailure(data) {
+    const f = data && data.failed;
+    if (!f && data && data.service_status === "unconfirmed") {
+      const once = `${data.song && data.song.uri}|unconfirmed|${data.rating}`;
+      if (this._ratingFailedShown === once) return;
+      this._ratingFailedShown = once;
+      const svc = data.service || "The music service";
+      const song = data.song && data.song.title ? `\u201c${data.song.title}\u201d` : "this song";
+      this._setNotice(false, data.rating === "down"
+        ? `${svc} doesn\u2019t confirm a thumbs-down: yours for ${song} was passed on, not confirmed.`
+        : `${svc} doesn\u2019t confirm a cleared rating: it may still hold your old thumb for ${song}.`);
+      return;
+    }
+    if (!f || this._ratingFailedShown === `${data.song && data.song.uri}|${f.wanted}`) return;
+    this._ratingFailedShown = `${data.song && data.song.uri}|${f.wanted}`;
+    const song = data.song && data.song.title ? `\u201c${data.song.title}\u201d` : "this song";
+    const what = f.wanted === "up" ? "thumbs-up" : f.wanted === "down" ? "thumbs-down" : "cleared rating";
+    this._setNotice(false, `${data.service || "The music service"} didn't take the ${what} for ${song}.`);
+  }
+
+  _thumbsState(playing) {
     const kind = this._track().kind;
     if (kind !== "music") {
       return { can: false, why: kind === "news"
@@ -9956,21 +10628,29 @@ class ParlorwaveRadioPanel extends HTMLElement {
         : "A DJ break cannot be rated \u2014 only the music can." };
     }
     if (!playing) return { can: false, why: "Nothing is playing to rate." };
-    return { can: true, why: null };
+    const r = this._rating;
+    const d = r && r.key === this._ratingKey() ? r.data : null;
+    if (!d) return { can: false, value: "none", why: "Reading this song\u2019s rating\u2026" };
+    if (d.rateable === false) return { can: false, value: "none", why: "This can\u2019t be rated." };
+    return { can: true, why: null, value: d.rating || "none",
+             sending: d.service_status === "sending",
+             unconfirmed: d.service_status === "unconfirmed", service: d.service || null };
   }
 
   _renderThumbs(playing) {
     const st = this._thumbsState(playing);
-    if (st.hide) return "";
-    const off = !st.can;
-    const t = (label) => this._esc(st.why || label);
+    const dis = !st.can || this._busy === "rating" ? "disabled" : "";
+    const up = st.value === "up", down = st.value === "down";
+    const tip = (on, plain) => this._esc(st.why || (on
+      ? `${plain}${st.sending ? ` \u2014 sending to ${st.service}`
+          : st.unconfirmed ? ` \u2014 passed to ${st.service}, not confirmed` : ""}. Press again to clear.`
+      : plain));
+    const cls = (on) => `icon${on ? " on" : ""}${on && st.sending ? " sending" : ""}${on && st.unconfirmed ? " unconfirmed" : ""}`;
     return `
-      <button class="icon" ${this._busyAttr("thumbs_down")} id="thumb-down"
-              title="${t("Fewer like this")}"
-              aria-label="I dislike this song" ${off ? "disabled" : ""}>👎</button>
-      <button class="icon" ${this._busyAttr("thumbs_up")} id="thumb-up"
-              title="${t("More like this")}"
-              aria-label="I like this song" ${off ? "disabled" : ""}>👍</button>`;
+      <button class="${cls(down)}" id="thumb-down" title="${tip(down, "You dislike this song")}"
+              aria-label="I dislike this song" aria-pressed="${down}" ${dis}>\u{1F44E}</button>
+      <button class="${cls(up)}" id="thumb-up" title="${tip(up, "You like this song")}"
+              aria-label="I like this song" aria-pressed="${up}" ${dis}>\u{1F44D}</button>`;
   }
 
   /* The five controls, in the order a hand reaches for them. Previous and
@@ -9985,8 +10665,6 @@ class ParlorwaveRadioPanel extends HTMLElement {
       : this._tbtn("tr-play", "▶", "Play", can.play, t);
     return `
       <div class="transport" role="group" aria-label="Playback controls">
-        ${this._renderThumbs(playing)}
-        ${this._thumbsState(playing).hide ? "" : `<span class="tsep" aria-hidden="true"></span>`}
         ${this._tbtn("tr-prev", "⏮", "Previous track", can.prev, t)}
         ${playPause}
         ${this._tbtn("tr-next", "⏭", "Next track", can.next, t)}
@@ -10810,6 +11488,10 @@ class ParlorwaveRadioPanel extends HTMLElement {
             ? `<div class="hint">On air now.</div>`
             : `<div class="hint">Nothing said yet. The first break arrives once music is playing on a DJ-enabled speaker.</div>`)}
         ${topics ? `<div class="lastbreak-topics">${this._esc(topics)}</div>` : ""}
+        ${!live && spoken ? (() => {
+          const again = this._breakListenControl(ref, !!a.last_break_audio);
+          return again ? `<div class="lastbreak-listen">${again}</div>` : "";
+        })() : ""}
         ${ref && this._diagAllowed() ? `<div class="lastbreak-inspect"><button class="inlink"
           data-diag-inspect="${this._esc(ref)}">Inspect in diagnostics ›</button></div>` : ""}
         ${this._historyOpen ? this._renderHistory(ref) : ""}
@@ -11031,7 +11713,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
     }
     return `<div class="history">${items.map((it) => {
       const [icon, label] = HISTORY_TYPE[it.type] || ["🎙", it.type];
-      const meta = [this._localTime(it.at), label,
+      const meta = [this._historyWhen(it.at), label,
         it.origin ? { exact: "Exact", smart: "Smart",
                       deterministic: "Deterministic" }[it.origin] || null : null,
         it.personality ? this._personaName(it.personality) : null,
@@ -11039,6 +11721,10 @@ class ParlorwaveRadioPanel extends HTMLElement {
       return `<div class="hrow" data-hkey="${this._esc(key(it))}">
         <div class="hmeta">${icon} ${this._esc(meta)}</div>
         ${it.text ? `<div class="htext">${this._esc(it.text)}</div>` : ""}
+        ${it.type !== "news_bulletin" ? (() => {
+          const again = this._breakListenControl(it.id, !!it.audio_available);
+          return again ? `<div class="hlisten">${again}</div>` : "";
+        })() : ""}
         ${it.id && it.type !== "news_bulletin" && this._diagAllowed() ? `<button class="inlink hinspect"
           data-diag-inspect="${this._esc(it.id)}">Inspect ›</button>` : ""}
       </div>`; }).join("")}</div>`;
@@ -11264,9 +11950,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       const out = await this._ws("parlorwave_radio/voice_collection_audio", { entry_id: id });
       const bytes = Uint8Array.from(atob(out.audio_b64 || ""), (ch) => ch.charCodeAt(0));
       const url = URL.createObjectURL(new Blob([bytes], { type: out.content_type || "audio/wav" }));
-      const audio = new Audio(url);
-      audio.addEventListener("ended", () => URL.revokeObjectURL(url));
-      await audio.play();
+      await this._playPreview(new Audio(url), url);
     } catch (e) {
       this._vc.error = "That recording could not be played: " + ((e && e.message) || e);
     }
@@ -11577,6 +12261,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
           ${this._numberRow("cadence", this._cadence, "Minimum minutes between breaks")}
           ${this._toggleRow("weather", this._weather, "The DJ may mention the weather")}
           ${this._toggleRow("calendar", this._calendar, "The DJ may mention what's coming up")}
+          ${this._toggleRow("seasonal", this._seasonal, "The DJ may mention holidays and the time of year")}
           ${this._toggleRow("music-facts", this._musicFacts,
             "Between songs the DJ may share a fact from Music Assistant's own artist and album descriptions. The built-in writer reads them, so they sound much the same whichever personality is on")}
         </div>
@@ -13233,6 +13918,8 @@ class ParlorwaveRadioPanel extends HTMLElement {
 
       ${this._renderProgrammingCard()}
 
+      ${this._renderAgendaCard()}
+
       ${this._renderStationAdvanced(`
       <section class="card secondary">
         <h2>Music source</h2>
@@ -13263,6 +13950,8 @@ class ParlorwaveRadioPanel extends HTMLElement {
       ${this._renderRequestLineCard()}
 
       ${this._renderProgrammingCard()}
+
+      ${this._renderAgendaCard()}
 
       ${this._renderStationAdvanced(`
       <section class="card secondary">
@@ -13461,8 +14150,370 @@ class ParlorwaveRadioPanel extends HTMLElement {
       warn: '<path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/>',
       plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
       close: '<path d="M6 6l12 12M18 6 6 18"/>',
+      song: '<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>',
+      repeat: '<path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>',
+      rest: '<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>',
+      mix: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+      lineup: '<path d="M4 6h11M4 12h11M4 18h7"/><path d="M17 15l4 3-4 3z"/>',
     }[name] || "";
     return `<svg class="st-ico" viewBox="0 0 24 24" aria-hidden="true" focusable="false">${d}</svg>`;
+  }
+
+  /* WHAT'S PLANNED: the programming agenda. One answer from the service
+   * lists everything the station has planned, whoever owns it --
+   * announcements, scheduled songs, standing and seasonal programming,
+   * rests, a listener's temporary mix and the songs they lined up -- already
+   * sorted into on now, coming up, resting and recently. This card draws
+   * that answer and decides nothing: a row carries a button for each action
+   * the answer offers on it (Rest tonight, Resume, Cancel) and no other,
+   * and the service decides what a press does (see _agendaSend).
+   *
+   * It is honest about what it does not know. No station clock: it says it
+   * is waiting for one. A part that could not be read is named, never drawn
+   * as an empty list. A service too old to answer: no card at all. Every
+   * time on it is the STATION's wall clock, taken from the stamps as
+   * written, with a date whenever it is not today. */
+  _renderAgendaCard() {
+    const a = this._agenda;
+    const d = a && a.data;
+    if (!d) return "";                 // not read yet, or an older service
+    const st = this._agendaAct;
+    // the last answer: said once, politely; gone on its close or at the next press
+    const said = st.said ? `
+        <div class="notice ${st.said.tone === "ok" ? "ok" : st.said.tone === "err" ? "err" : "warn"} ag-msg" role="status" aria-live="polite"
+             tabindex="-1" data-focus="ag-said"><span class="notice-text">${this._esc(st.said.text)}</span>
+          <button class="notice-x" id="ag-said-close" aria-label="Dismiss this message"
+                  title="Dismiss">\u00d7</button></div>` : "";
+    const frame = (inner) => `
+      <section class="card ag-card" aria-label="What's planned">
+        <h2>What's planned</h2>${said}
+        ${inner}
+      </section>`;
+    if (d.ok === false) {
+      return d.reason === "no_station_clock"
+        ? frame(`<div class="ag-calm">Waiting for the house clock.</div>`) : "";
+    }
+    const GROUPS = [["on_now", "On now"], ["coming_up", "Coming up"],
+                    ["resting", "Resting"], ["recent", "Recently"]];
+    if (d.ok !== true || !GROUPS.every(([k]) => Array.isArray(d[k]))) return "";
+    const src = d.sources || {};
+    const unread = [
+      ["announcements", "Announcements could not be read, so none are shown here."],
+      ["calendar", "Scheduled songs, standing programming and rests could not be read, so none are shown here."],
+      ["mix", "Temporary mixes and lined-up requests could not be read, so none are shown here."],
+    ].filter(([k]) => src[k] === "unreadable").map(([, say]) => `
+        <div class="ag-warn"><span class="badge warning">Not read</span> ${say}</div>`).join("");
+    const problems = Array.isArray(d.problems) ? d.problems : [];
+    const all = GROUPS.reduce((n, [k]) => n.concat(d[k]), []).concat(problems);
+    const lists = GROUPS.filter(([k]) => d[k].length).map(([k, label]) => `
+        <div class="qhead">${label}</div>
+        <div class="ag-list" role="list" aria-label="${label}">${
+          d[k].map((e) => this._renderAgendaRow(e, k, d.now, all)).join("")}</div>`).join("");
+    const trouble = problems.length ? `
+        <div class="qhead">Needs attention</div>
+        <div class="ag-list" role="list" aria-label="Needs attention">${
+          problems.map((e) => this._renderAgendaRow(e, "problems", d.now, all)).join("")}</div>` : "";
+    const pend = this._agendaPendingHtml(d);
+    const notes = this._agendaNoticesHtml(d);
+    const calm = !lists && !trouble && !unread && !pend
+      ? `<div class="ag-calm">Nothing is planned right now.</div>` : "";
+    const ask = st.ask && st.ask.id === "*" ? st.ask : null;
+    const foot = this._agendaCanRestAll(d) ? `
+        <div class="ag-foot">${ask ? this._agendaAskHtml(ask, "standing programming") : `
+          <button class="ghost small" id="ag-normal" ${st.busy ? "disabled" : ""}>Back to normal</button>
+          <span class="hint">Rests standing programming until tonight.</span>`}
+        </div>` : "";
+    // What is choosing the music now, so a row's "on now" is read against
+    // it: a Pandora station, a playlist, or
+    // ParlorWave's own radio, from Music Assistant's queue.
+    const prog = d.music && d.music.programming && d.music.programming.label
+      ? `<div class="ag-source">Music programming: ${this._esc(d.music.programming.label)}</div>` : "";
+    return frame(`${prog}${unread}${notes}${pend}${calm}${lists}${trouble}${foot}`);
+  }
+
+  /* UI-5: what the Request Line is waiting on an answer to -- its read-back
+   * or its question, the answers it accepts, and until when. A question
+   * asked HERE (the panel's own Request Line) can be answered from the card:
+   * a press says the answer to the Request Line exactly as typing it would
+   * (parlorwave_radio/mix), so the service decides everything, an
+   * administrator's yes included. A question asked elsewhere -- by voice --
+   * is shown, and answered where it was asked. */
+  _agendaPending(d) {
+    return (d && Array.isArray(d.pending) ? d.pending : [])
+      .filter((x) => x && typeof x.question === "string" && x.question);
+  }
+
+  _agendaPendingHtml(d) {
+    const list = this._agendaPending(d);
+    if (!list.length) return "";
+    const st = this._agendaAct;
+    return `
+        <div class="qhead">Waiting for an answer</div>
+        <div class="ag-list" role="list" aria-label="Waiting for an answer">${list.map((x, i) => {
+          const here = x.door === "panel";
+          const choices = here && Array.isArray(x.choices) ? x.choices.map((c, j) => [c, j]).filter(([c]) =>
+            c && typeof c.label === "string" && c.label && typeof c.say === "string" && c.say).slice(0, 6) : [];
+          const until = this._stationWhen(x.expires_at, d.now);
+          const where = here ? (choices.length ? "" : "Answer it in the Request Line.")
+            : String(x.door || "").startsWith("assist") ? "Asked by voice: answer it there."
+              : "Answer it where it was asked.";
+          const meta = [until ? `Waits until ${until}` : "", where].filter(Boolean).join(" \u00b7 ");
+          return `
+          <div class="ag-row" role="listitem">
+            <span class="ag-icon" aria-hidden="true">${this._stIcon("speaker")}</span>
+            <div class="ag-body">
+              <div class="ag-ask-text">${this._esc(x.question)}</div>
+              ${meta ? `<div class="ag-when">${this._esc(meta)}</div>` : ""}${choices.length ? `
+              <div class="row tight">${choices.map(([c, j]) => `
+                <button class="${j === 0 ? "" : "ghost "}small" data-ag-say="${i}" data-ag-choice="${j}"
+                        aria-label="${this._esc(`${c.label}: ${x.question}`)}"
+                        ${st.busy ? "disabled" : ""}>${this._esc(c.label)}</button>`).join("")}
+              </div>` : ""}
+            </div>
+          </div>`; }).join("")}</div>`;
+  }
+
+  /* UI-6: a notice (did not play or air, held back, nothing to play) is
+   * shown once, above the lists, until it is dismissed. A dismissal is kept
+   * in this browser by the notice's own id, which the service keeps the
+   * same for the same event, so it stays dismissed and a new event shows. */
+  _agendaDismissed() {
+    if (!this._agendaGone) {
+      let ids = [];
+      try {
+        if (typeof localStorage !== "undefined") {
+          const v = JSON.parse(localStorage.getItem("parlorwave_agenda_dismissed") || "[]");
+          if (Array.isArray(v)) ids = v.filter((x) => typeof x === "string").slice(-200);
+        }
+      } catch (e) { ids = []; }
+      this._agendaGone = ids;
+    }
+    return this._agendaGone;
+  }
+
+  _agendaDismiss(i) {
+    const d = this._agenda && this._agenda.data;
+    const n = d && Array.isArray(d.notices) ? d.notices[i] : null;
+    if (!n || typeof n.id !== "string" || !n.id) return;
+    const ids = this._agendaDismissed().filter((x) => x !== n.id).concat([n.id]).slice(-200);
+    this._agendaGone = ids;
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem("parlorwave_agenda_dismissed", JSON.stringify(ids));
+    } catch (e) { /* kept for this page only */ }
+    this._render();
+  }
+
+  _agendaNoticesHtml(d) {
+    const gone = new Set(this._agendaDismissed());
+    const list = (d && Array.isArray(d.notices) ? d.notices : []).map((n, i) => [n, i]).filter(([n]) =>
+      n && typeof n.id === "string" && n.id && typeof n.text === "string" && n.text && !gone.has(n.id)).slice(0, 8);
+    return list.map(([n, i]) => `
+        <div class="notice warn ag-notice" role="status"><span class="notice-text">${this._esc(n.text)}</span>
+          <button class="notice-x" data-ag-dismiss="${i}" aria-label="${this._esc(`Dismiss: ${n.text}`)}"
+                  title="Dismiss">\u00d7</button></div>`).join("");
+  }
+
+  /* The one question on show: the service's read-back of a proposal
+   * (Confirm), or the card's own "Cancel this?" (Cancel it). Keep it sends
+   * nothing. `name` is what the question is about, for a screen reader. */
+  _agendaAskHtml(a, name) {
+    const yes = a.local ? "Cancel it" : "Confirm";
+    return `
+              <div class="ag-ask" role="group" tabindex="-1" data-focus="ag-ask"
+                   aria-label="${this._esc(`${a.local ? "Cancel" : "Confirm"}: ${name}`)}" aria-describedby="ag-ask-text">
+                <div class="ag-ask-text" id="ag-ask-text">${this._esc(a.local ? "Cancel this?" : a.text)}</div>
+                <div class="row tight">
+                  <button class="small" id="ag-yes" aria-label="${this._esc(`${yes}: ${name}`)}">${yes}</button>
+                  <button class="ghost small" id="ag-no" aria-label="${this._esc(`Keep it: ${name}`)}">Keep it</button>
+                </div>
+              </div>`;
+  }
+
+  /* A row's buttons, from the actions the agenda offers on it -- or, while
+   * this row's question is on show, the question in their place. Every
+   * button names its row for a screen reader. */
+  _agendaRowActions(e, group, name) {
+    const st = this._agendaAct;
+    const offered = this._agendaOffered(e);
+    if (!offered.length) return "";
+    const a = st.ask;
+    if (a && a.id === e.id && a.group === group && offered.some((x) => x.action === a.action)) {
+      return this._agendaAskHtml(a, name);
+    }
+    const ed = st.edit;
+    if (ed && ed.id === e.id && ed.group === group && offered.some((x) => x.action === "edit")) {
+      return `
+              <div class="ag-ask" role="group" aria-label="${this._esc(`Edit the words: ${name}`)}">
+                <input type="text" class="small-input ag-edit" id="ag-edit-text" maxlength="${e.via === "request_line" ? 240 : 500}"
+                       value="${this._esc(ed.text)}" aria-label="${this._esc(`New words: ${name}`)}">
+                <div class="row tight">
+                  <button class="small" id="ag-edit-save" aria-label="${this._esc(`Save the words: ${name}`)}">Save</button>
+                  <button class="ghost small" id="ag-edit-keep" aria-label="${this._esc(`Keep it: ${name}`)}">Keep it</button>
+                </div>
+              </div>`;
+    }
+    const word = (x) => (x.action === "rest" ? "Rest tonight"
+      : x.action === "resume" ? (e.kind === "rest" ? "End rest" : "Resume")
+        : x.action === "edit" ? "Edit" : "Cancel");
+    return `
+              <div class="ag-acts">${offered.map((x) => `
+                <button class="ghost small" data-ag-act="${x.action}" data-ag-group="${this._esc(group)}"
+                        data-ag-id="${this._esc(e.id)}" aria-label="${this._esc(`${word(x)}: ${name}`)}"
+                        ${st.busy ? "disabled" : ""}>${word(x)}</button>`).join("")}
+              </div>`;
+  }
+
+  _renderAgendaRow(e, group, now, all) {
+    e = e || {};
+    // (a word from the answer is only ever looked up, never trusted: one
+    // that names nothing here, or an object's own plumbing, says nothing)
+    const kind = {
+      announcement: ["speaker", "Announcement"],
+      scheduled_song: ["song", "Scheduled song"],
+      standing: ["repeat", e.one_day === true ? "Programming for one day"
+        : e.seasonal ? "Seasonal programming" : "Standing programming"],
+      rest: ["rest", "Rest"],
+      temporary: ["mix", "Temporary mix"],
+      request: ["lineup", "Lined-up request"],
+    }[String(e.kind)];
+    const known = Array.isArray(kind) ? kind : ["warn", "Programming"];
+    const lines = this._agendaLines(e, group, now, all);
+    const where = this._agendaScope(e);
+    if (where) lines.push(where);
+    const title = String(e.title || "");
+    const said = e.said && String(e.said) !== title ? String(e.said) : "";
+    // a rest the owner did not name is titled "A rest": the kind would say it twice
+    const label = e.kind === "rest" && /^a rest$/i.test(title) ? "" : known[1];
+    return `
+          <div class="ag-row${group === "recent" ? " ag-past" : ""}" role="listitem">
+            <span class="ag-icon" aria-hidden="true">${this._stIcon(group === "problems" ? "warn" : known[0])}</span>
+            <div class="ag-body">
+              <div class="ag-head">${title ? `<span class="ag-title">${this._esc(title)}</span> ` : ""}${label ? `<span class="ag-kind">${label}</span>` : ""}</div>
+              ${said ? `<div class="ag-said">${this._esc(said)}</div>` : ""}
+              ${lines.length ? `<div class="ag-when">${this._esc(lines.join(" · "))}</div>` : ""}
+              ${e.note ? `<div class="ag-note">${this._esc(e.note)}</div>` : ""}${
+                e.source_note ? `<div class="ag-note ag-src${e.under_source === "incompatible" ? " held" : ""}">${this._esc(e.source_note)}</div>` : ""}${
+                this._agendaRowActions(e, group, title || known[1])}
+            </div>
+          </div>`;
+  }
+
+  /* When a row starts, ends and ends BY ITSELF, in a person's words. The
+   * owner's own state word (`detail`) is turned into plain language only
+   * for the few words listed here; any other is left unsaid rather than
+   * shown raw. */
+  _agendaLines(e, group, now, all) {
+    const t = (iso) => this._stationWhen(iso, now);
+    // a phrase with a time in it, or nothing when the stamp cannot be read
+    const at = (words, iso) => { const w = t(iso); return w ? `${words} ${w}` : ""; };
+    const lines = [];
+    const reason = (/\(([a-z_]+)\)\s*$/.exec(String(e.detail || "")) || [])[1] || "";
+    const plain = (words) => (typeof words === "string" ? words : "");
+    // (standing rows already carry one "until" -- on until, resting until)
+    const lasting = () => (e.expires_at ? at("Ends by itself", e.expires_at)
+      : e.kind === "standing" ? "Stays until cancelled" : "Until cancelled");
+    const once = e.kind === "announcement" || e.kind === "scheduled_song";
+    const verb = e.kind === "announcement" ? "air" : "play";
+    if (group === "problems") {
+      lines.push(e.kind === "announcement" && e.detail && String(e.detail).startsWith("invalid")
+        ? plain(this._announceStatus({ state: "invalid", invalid_reason: reason })) || "Can't air"
+        : "This entry could not be read.");
+      if (e.starts_at) lines.push(t(e.starts_at));
+    } else if (group === "recent") {
+      if (e.state === "cancelled") lines.push("Cancelled");
+      else if (e.state === "missed") {
+        const why = e.kind === "scheduled_song" ? plain({
+          station_off: "the radio was off",
+          player_paused: "the radio was paused",
+          no_boundary: "no song change came in time",
+          missed_while_down: "ParlorWave Radio was not running",
+          not_placed: "it could not be put in line",
+          window_missed: "it could not be placed in time",
+          queued_not_aired: "playback stopped before it played",
+          ambiguous_station: "two stations were playing at once",
+          station_not_playing: "the radio was not playing",
+        }[reason]) : "";
+        lines.push(`Did not ${verb}${why ? `: ${why}` : ""}`);
+      } else if (once) {
+        const word = e.kind === "announcement" ? "Aired" : "Played";
+        lines.push((e.aired_at && at(word, e.aired_at)) || word);
+      } else lines.push("Ended");
+      if (once && e.starts_at) lines.push(at("Was due", e.starts_at));
+      else if (!once && (e.ends_at || e.expires_at) && e.state !== "cancelled") {
+        lines.push(t(e.expires_at || e.ends_at));
+      }
+    } else if (once) {
+      if (e.starts_at) lines.push(at(group === "on_now" ? "Due" : (verb === "air" ? "Airs" : "Plays"), e.starts_at));
+      if (group === "on_now" && e.kind === "announcement"
+          && String(e.detail || "").startsWith("committed")) lines.push("In line to air");
+      if (e.expires_at) lines.push(at("Not after", e.expires_at));
+      if (e.kind === "announcement" && e.via === "request_line") lines.push("Asked for on the Request Line");
+      if (e.kind === "announcement" && e.changes === "own_calendar") lines.push("Changed in its own calendar");
+      if (e.kind === "announcement" && e.changes === "calendar_not_writable") {
+        lines.push("This calendar doesn't let ParlorWave change it");
+      }
+    } else if (e.kind === "rest") {
+      const rested = e.rests ? all.find((x) => x && x.id === e.rests) : null;
+      if (rested && rested.title) lines.push(`Rests ${rested.title}`);
+      if (group === "coming_up" && e.starts_at) lines.push(at("Starts", e.starts_at));
+      if (e.ends_at) lines.push(at("Programming returns", e.ends_at));
+    } else if (e.kind === "standing") {
+      if (group === "resting") {
+        lines.push((e.resting_until && at("Resting until", e.resting_until)) || "Resting");
+      } else if (group === "coming_up") {
+        if (e.starts_at) lines.push(at("Starts", e.starts_at));
+        if (e.ends_at && e.ends_at !== e.expires_at) lines.push(at("Until", e.ends_at));
+      } else {
+        const held = plain({
+          shadowed_by: "Waiting behind other programming right now",
+          capacity_deferred: "Waiting for room in the line-up",
+          station_off: "The radio is off",
+          pool_exhausted: "Nothing left to play for it right now",
+        }[String(e.detail)]);
+        if (held) lines.push(held);
+        if (e.ends_at && e.ends_at !== e.expires_at) lines.push(at("On until", e.ends_at));
+      }
+      lines.push(lasting());
+    } else if (e.kind === "temporary") {
+      lines.push(lasting());
+    }
+    return lines.filter(Boolean);
+  }
+
+  /* Where a row applies, when it is not simply "wherever the radio plays".
+   * A speaker is named by the agenda's own name for it (Music Assistant's,
+   * or the one the entry was given), else only when a read already in
+   * memory names it -- never shown as an id. */
+  _agendaScope(e) {
+    if (e.scope === "all_stations") return "Every station";
+    const id = e.scope && typeof e.scope === "object" ? e.scope.queue_id : null;
+    if (!id) return "";
+    const given = typeof e.scope.name === "string" ? e.scope.name.trim() : "";
+    if (given) return `On ${given}`;
+    const row = this._dialTargetVerdict(id);
+    const w = this._radioWhere();
+    const name = (row && row.name) || (w && w.station && w.station.id === id && w.station.name) || "";
+    if (name) return `On ${name}`;
+    return e.source === "calendar" ? "One speaker only" : "";
+  }
+
+  /* A station-local stamp as the station's own wall clock: the time, and
+   * the date too whenever it is not the day of `now` (the agenda's own
+   * station-local "now"). The digits are read from the stamp as written,
+   * so the browser's time zone never moves them. */
+  _stationWhen(iso, now) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(iso || ""));
+    if (!m) return "";
+    // (no-break spaces: a phone wraps between the date and the time, or
+    // between two phrases, never inside "Oct 10" or "9:00 PM")
+    const time = this._localTime(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}`).replace(/ /g, "\u00a0");
+    const today = String(now || "").slice(0, 10);
+    if (today === `${m[1]}-${m[2]}-${m[3]}`) return time;
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const day = days[new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()];
+    const year = today && today.slice(0, 4) !== m[1] ? `\u00a0${m[1]}` : "";
+    return `${day}\u00a0${months[+m[2] - 1]}\u00a0${+m[3]}${year}, ${time}`;
   }
 
   /* --- On-air station (Station Programmer, Mode 2) -------------------------
@@ -14417,6 +15468,17 @@ class ParlorwaveRadioPanel extends HTMLElement {
     return m;
   }
 
+  /* Is the add-on's answer a question back -- "which one?", "what time?"
+   * -- rather than a refusal? Flagged `question`, a clarify_ reason, or a
+   * sentence that ends asking. A question is a turn in the conversation and
+   * never shows in the error colour. */
+  _rlAsked(m) {
+    if (!m) return false;
+    if (m.question) return true;
+    if (typeof m.reason === "string" && m.reason.startsWith("clarify")) return true;
+    return /\?[”"']?\s*$/.test(String(m.reply || ""));
+  }
+
   _rlFill(m, text, state) {
     m.text = String(text || "");
     m.state = state;
@@ -14519,7 +15581,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
         + "(“start a 90s rock station”), or tell you what's playing.";
     // An announcement is answered here, before the mix reader: its words
     // are the person's own, never words about the mix.
-    if (intent.kind === "announce") return this._rlAnnounce(intent);
+    if (intent.kind === "announce") return this._rlAnnounce(intent, text);
     // "Never mind" while the line still holds the panel's OWN station offer
     // or station question: that is what is cancelled, before anything is sent.
     if (intent.kind === "dismiss" && this._rlStationPending()) return this._rlCancelStation();
@@ -14537,6 +15599,10 @@ class ParlorwaveRadioPanel extends HTMLElement {
     } catch (e) {
       mixDown = true;
     }
+    if (m && m.handled && m.announce_now && m.message) {
+      // "remind everyone to ...": an announcement for now, in the add-on's words
+      return this._rlAnnounce({ kind: "announce", message: String(m.message), timed: false, immediate: false }, text, true);
+    }
     if (m && m.handled) {
       if (m.ok) this._mix = m.mix || null;
       if (m.ok && m.mix && m.mix.queue_id) this._mixQueue = m.mix.queue_id;
@@ -14546,7 +15612,9 @@ class ParlorwaveRadioPanel extends HTMLElement {
         this._program = m.program || null;
         this._mix = m.mix || null;
       }
-      return { state: m.ok ? "ok" : "err",
+      // A question back (which one? what time?) is a turn in the
+      // conversation, not a failure: never in the error colour (12-08).
+      return { state: m.ok ? "ok" : (this._rlAsked(m) ? "info" : "err"),
                text: String(m.reply || (m.ok ? "Done." : "That didn't work, so nothing changed.")) };
     }
     if (intent.kind === "dismiss") return this._rlDismiss();
@@ -14612,17 +15680,39 @@ class ParlorwaveRadioPanel extends HTMLElement {
    * reports it AIRED (Announce Now saw it start and finish). Every other
    * ending is said for what it is -- the same words a moment after they
    * aired are "not repeated", never announced again (D7-1). */
-  async _rlAnnounce(intent) {
+  async _rlAnnounce(intent, text, read) {
+    // A time anywhere: the add-on reads it first (announce_schedule) -- a
+    // scheduled announcement goes on the announcements calendar, a question
+    // is asked, or it answers `announce_now` and the line goes out as it
+    // always has. ANNOUNCE NOW never waits for a clock.
+    if (!read && !intent.immediate && text && (intent.timed || RL_TIMEISH.test(text))) {
+      let m = null;
+      try {
+        m = await this._ws("parlorwave_radio/mix", { text });
+      } catch (e) {
+        m = null;
+      }
+      if (m && m.handled && !m.announce_now) {
+        return { state: m.ok ? "ok" : (this._rlAsked(m) ? "info" : "err"),
+                 text: String(m.reply || (m.ok ? "Done." : "That didn't work, so nothing was scheduled.")) };
+      }
+      if (m && m.handled && m.announce_now) intent = Object.assign({}, intent, { timed: false });
+      else if (intent.timed && !m) {
+        return { state: "err", text: "I couldn't reach the station to schedule that, so nothing was "
+          + "scheduled or announced. Try again in a moment." };
+      }
+    }
     if (intent.timed) {
-      return { state: "unsupported", text: "Scheduling announcements from here comes in a later update, "
+      return { state: "unsupported", text: "Scheduling announcements needs the ParlorWave Radio update, "
         + "so nothing was announced. To announce it now, say it without the time." };
     }
     if (!intent.message) {
       return { state: "info", text: "What should I announce? Say “tell everyone dinner's ready”." };
     }
+    const immediate = !!intent.immediate;
     const sw = this._announceNow;
-    if (sw && sw.state === "off") return { state: "unsupported", text: this._rlAnnounceSaid("disabled") };
-    const body = { text: intent.message, request_id: this._rlRequestId() };
+    if (immediate && sw && sw.state === "off") return { state: "unsupported", text: this._rlAnnounceSaid("disabled") };
+    const body = { text: intent.message, request_id: this._rlRequestId(), delivery: immediate ? "now" : "next" };
     let r = null;
     for (let attempt = 0; attempt < 2 && !r; attempt++) {
       try {
@@ -14641,33 +15731,58 @@ class ParlorwaveRadioPanel extends HTMLElement {
     }
     if (r.refused) {
       return { state: r.refused === "disabled" ? "unsupported" : "err",
-               text: this._rlAnnounceSaid(r.refused) || `It wasn't queued: ${r.refused}. Nothing was announced.` };
+               text: this._rlAnnounceSaid(r.refused) || `That didn't go through (${r.refused}).` };
     }
     if (!r.id) {
       return { state: "err", text: "It was sent, but no announcement came back to follow, so I can't say whether it played." };
     }
-    const where = this._rlAnnouncedWhere(r.queue_id);
     if (r.phase && !RL_ANNOUNCE_LIVE.has(r.phase)) {
       const out = this._rlAnnounceOutcome(r);            // a resend of one that already ended
       return out;
     }
-    this._rlWatchAnnouncement(r.id, r.waiting_reason || null);
+    const line = this._rlAnnounceLine(r, immediate ? "now" : "next");
+    this._rlWatchAnnouncement(r.id, line, immediate ? "now" : "next");
     if (r.duplicate_of || r.replayed) {
-      return { state: "ok", text: `Those words are already queued for ${where}. I'll say when they've played.` };
+      return { state: "ok", text: "Those words are already lined up. I'll say when they've aired." };
     }
-    return { state: "ok", text: `Queued for ${where}. It plays as soon as nothing else is on the air; I'll say when it has played.` };
+    return { state: "ok", text: line };
+  }
+
+  /* What a LIVE line (queued/sending) is told now. Prefer the add-on's
+   * `plan`; an older add-on sends none, and then `delivery` and
+   * `waiting_reason` say only what is true of every way it may go out. */
+  _rlAnnounceLine(rec, delivery) {
+    const plan = rec && rec.plan;
+    if (plan && RL_ANNOUNCE_PLAN[plan]) {
+      if (plan === "after_speech" && RL_ANNOUNCE_WAITING[rec.waiting_reason]
+          && ["news_ahead", "announcement_ahead"].includes(rec.waiting_reason)) {
+        return RL_ANNOUNCE_WAITING[rec.waiting_reason];
+      }
+      return RL_ANNOUNCE_PLAN[plan];
+    }
+    const why = rec && rec.waiting_reason;
+    if (why && RL_ANNOUNCE_WAITING[why] && !(delivery !== "now" && why === "break_ahead")) {
+      return RL_ANNOUNCE_WAITING[why];
+    }
+    const d = (rec && rec.delivery) || delivery;
+    return d === "now" ? "Going on air now!" : "Got it \u2014 that'll go out at the next break.";
   }
 
   _rlAnnounceSaid(reason) {
     return {
-      disabled: "Announce Now is switched off in Settings, so nothing was announced. "
+      disabled: "Announce Now is switched off, so nothing went out. "
         + "It's the “Announce now” switch on the ParlorWave Radio device.",
-      announcements_disabled: "Announcements are switched off in Settings, so nothing was announced.",
-      busy: "Three announcements are already waiting. Try again in a moment. Nothing was announced.",
-      no_active_station: "Nothing is playing for the DJ right now, so there's no speaker to announce on. Nothing was announced.",
-      empty: "There were no words to announce, so nothing was announced.",
-      too_long: "That's too long to announce. Keep it under 240 characters. Nothing was announced.",
-      control_characters: "That has characters I can't announce, so nothing was announced.",
+      announcements_disabled: "Announcements are switched off in Settings, so nothing went out.",
+      busy: "Three announcements are already waiting. Try again in a moment.",
+      no_active_station: "Nothing is playing for the DJ yet, so there's nowhere to announce.",
+      dj_speaker_not_playing: "The DJ is on a speaker that isn't playing right now, so nothing "
+        + "went out. It never goes to another speaker instead. If you moved the music, the DJ "
+        + "keeps the paused speaker for up to half an hour.",
+      dj_speaker_not_selected: "The DJ is still following a speaker that's no longer one of its "
+        + "chosen speakers, so nothing went out. It never goes to another speaker instead.",
+      empty: "There were no words to announce.",
+      too_long: "That's too long to announce. Keep it under 240 characters.",
+      control_characters: "That has characters I can't announce.",
     }[reason];
   }
 
@@ -14689,7 +15804,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
    * it ends (at most thirteen minutes: ten of waiting, then the clip),
    * stopped when the panel goes away. A new reason for waiting is said
    * once; only `aired` is said as announced. */
-  async _rlWatchAnnouncement(id, said) {
+  async _rlWatchAnnouncement(id, said, delivery) {
     // ONE follower per announcement. The same words sent again (or a
     // replayed request_id) answer with the SAME announcement; a second
     // follower would say its outcome twice -- "Announced on …" for one airing.
@@ -14697,16 +15812,16 @@ class ParlorwaveRadioPanel extends HTMLElement {
     if (this._rlFollowing.has(id)) return;
     this._rlFollowing.add(id);
     try {
-      await this._rlFollow(id, said);
+      await this._rlFollow(id, said, delivery);
     } finally {
       this._rlFollowing.delete(id);
     }
   }
 
-  async _rlFollow(id, said) {
+  async _rlFollow(id, said, delivery) {
     const until = Date.now() + RL_ANNOUNCE_WATCH_MS;
     let misses = 0;
-    let lastWait = said;
+    let lastSaid = said;
     while (Date.now() < until) {
       await new Promise((resolve) => setTimeout(resolve, RL_ANNOUNCE_POLL_MS));
       if (this.isConnected === false) return;
@@ -14716,16 +15831,19 @@ class ParlorwaveRadioPanel extends HTMLElement {
         misses = 0;
       } catch (e) {
         if (++misses >= 3) {
-          this._rlTell("I lost track of the announcement, so I can't say whether it played.", "err");
+          this._rlTell("I lost track of the announcement, so I can't say whether it aired.", "err");
           return;
         }
         continue;
       }
       const phase = rec && rec.phase;
       if (RL_ANNOUNCE_LIVE.has(phase)) {
-        const why = phase === "queued" ? (rec.waiting_reason || null) : null;
-        if (why && why !== lastWait && RL_ANNOUNCE_WAITING[why]) this._rlTell(RL_ANNOUNCE_WAITING[why], "info");
-        if (why) lastWait = why;
+        // Said once, and again only when the truth changes (a plan or a
+        // wait moved); an unchanged line is never repeated.
+        const line = this._rlAnnounceLine(rec || {}, delivery);
+        if (!(rec && (rec.plan || rec.waiting_reason)) && (rec.delivery || delivery) !== "now") continue;
+        if (line !== lastSaid) this._rlTell(line, "info");
+        lastSaid = line;
         continue;
       }
       const out = this._rlAnnounceOutcome(rec || {});
@@ -14733,7 +15851,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       return;
     }
     if (this.isConnected === false) return;
-    this._rlTell("I stopped checking, so I can't say yet whether it played.", "info");
+    this._rlTell("I stopped checking, so I can't say yet whether it aired.", "info");
   }
 
   _rlAnnounceOutcome(rec) {
@@ -14741,40 +15859,42 @@ class ParlorwaveRadioPanel extends HTMLElement {
     const detail = String(rec.reason || "");
     switch (rec.phase) {
       case "aired":
-        return { state: "ok", text: `Announced on ${this._rlAnnouncedWhere(rec.queue_id)}.` };
+        return { state: "ok", text: rec.carrier === "dj_break"
+          ? "Announcement aired \u2014 the DJ read it out in a break."
+          : "Announcement aired." };
       case "failed":
         // a hand-over Announce Now refused (now_refused:<reason>) is said
         // for its reason, never as "something went wrong"
         return { state: "err", text: detail.startsWith("render_failed")
-          ? "It didn't play: the voice couldn't speak it."
+          ? "Couldn't air it: the voice couldn't speak it."
           : detail.startsWith("ma_")
-            ? "It didn't play: Music Assistant couldn't play it."
+            ? "Couldn't air it: Music Assistant couldn't play it."
             : detail === "disabled"
-              ? "It didn't play: Announce Now was switched off before it started."
+              ? "Couldn't air it: Announce Now was switched off before it started."
               : detail === "busy"
-                ? "It didn't play: three announcements were already waiting for that speaker."
-                : "It didn't play: something went wrong on my side." };
+                ? "Couldn't air it: three announcements were already waiting."
+                : "Couldn't air it: something went wrong on my side." };
       case "unconfirmed":
-        return { state: "info", text: "I can't confirm it played. Music Assistant may have played it; it won't be sent again." };
+        return { state: "info", text: "I can't confirm it aired. Music Assistant may have played it; it won't be sent again." };
       case "not_repeated":
         // D7-1 (Lab, Delta 7): the same words had just aired on that speaker.
-        // Its own ending, never the earlier airing's "Announced on …"
-        return { state: "info", text: `Not repeated: those words were just announced on ${this._rlAnnouncedWhere(rec.queue_id)}, so they weren't played again.` };
+        // Its own ending, never the earlier airing's "Announcement aired"
+        return { state: "info", text: "Not repeated: those words just aired." };
       case "cancelled":
         return { state: "info", text: why === "now_disabled" || detail === "disabled"
-          ? "It was cancelled before it played: Announce Now was switched off."
-          : "It was cancelled before it played." };
+          ? "Cancelled: Announce Now was switched off."
+          : "Cancelled before it aired." };
       case "expired":
         return { state: "err", text: {
-          news_ahead: "It didn't play: the news was still on when its ten minutes ran out, so it was dropped.",
-          break_ahead: "It didn't play: the DJ was still on when its ten minutes ran out, so it was dropped.",
-          announcement_ahead: "It didn't play: another announcement was still on when its ten minutes ran out, so it was dropped.",
-          queue_incompatible: "It didn't play: the Endless Mix was still on when its ten minutes ran out, so it was dropped.",
-          dynamic_queue_unverified: "It didn't play: the Endless Mix was still on when its ten minutes ran out, so it was dropped.",
-          queue_unreadable: "It didn't play: I couldn't read what the speaker was playing before its ten minutes ran out, so it was dropped.",
-          program_check_failed: "It didn't play: I couldn't tell whether the news or the DJ was on before its ten minutes ran out, so it was dropped.",
-          session_changed: `It didn't play: the music on ${this._rlAnnouncedWhere(rec.queue_id)} changed before it could, so it was dropped.`,
-        }[why] || "It didn't play: it waited too long to start, so it was dropped." };
+          news_ahead: "Dropped: the news ran past its ten minutes.",
+          break_ahead: "Dropped: a DJ break ahead of it never cleared in ten minutes.",
+          announcement_ahead: "Dropped: another announcement was still on after ten minutes.",
+          queue_incompatible: "Dropped: the Endless Mix was still on after ten minutes.",
+          dynamic_queue_unverified: "Dropped: the Endless Mix was still on after ten minutes.",
+          queue_unreadable: "Dropped: I couldn't read what the speaker was playing in ten minutes.",
+          program_check_failed: "Dropped: I couldn't tell whether the news or the DJ was on in ten minutes.",
+          session_changed: `Dropped: the music on ${this._rlAnnouncedWhere(rec.queue_id)} changed before it could air.`,
+        }[why] || "Dropped: it waited too long to start." };
       default:
         return { state: "err", text: "I can't tell what happened to the announcement." };
     }
@@ -16359,6 +17479,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       ${this._renderSetupChecklist(r)}
       ${this._renderIssues(r)}
       ${this._renderSources(r)}
+      ${this._renderAssistAndKnowledge()}
       ${this._renderFaceplateSetting()}
       ${this._renderExtras(r)}
       ${this._renderDiagnostics()}`;
@@ -16930,6 +18051,15 @@ class ParlorwaveRadioPanel extends HTMLElement {
           </div>
           <div class="src-body">${this._renderCalendarPicker()}</div>
         </div>
+        ${this._renderAnnounceCalendar() ? `<div class="src-row" data-focus="sources-announce-calendar">
+          <div class="src-head">
+            <div class="label">Announcements calendar</div>
+            <div class="hint">The one calendar ParlorWave writes to: scheduled announcements
+            go here, and are changed or cancelled here. Every other calendar is only read.</div>
+          </div>
+          <div class="src-body">${this._renderAnnounceCalendar()}</div>
+        </div>` : ""}
+        ${this._renderMusicServices()}
         ${c.error ? `<div class="setup-callout">ParlorWave Radio could not be
           given these facts on the last try. It keeps retrying, and the DJ
           simply leaves them out until it succeeds.</div>` : ""}
@@ -17089,6 +18219,75 @@ class ParlorwaveRadioPanel extends HTMLElement {
         and no new announcements are picked up.</div>` : ""}
       ${locked ? `<div class="hint">Only a Home Assistant administrator can change this.</div>` : ""}
       ${this._renderCalTest()}`;
+  }
+
+  /* THE ONE CALENDAR PARLORWAVE WRITES TO (Owner 12-07). Chosen from the
+   * calendars already selected (and saved) above, or Automatic -- a
+   * selected calendar named "ParlorWave Announcements" -- or None. An
+   * existing calendar is used as it is: nothing is renamed or made. One
+   * control, saved when it changes; what is in force is said under it. */
+  _renderAnnounceCalendar() {
+    const d = this._sources && this._sources.data;
+    if (!d || !d.ok || !d.announcement_calendar) return "";
+    const a = d.announcement_calendar;
+    const rows = (d.calendars || {}).entities || [];
+    const stored = list_of((d.calendars || {}).selected);
+    const name = (id) => { const r = rows.find((x) => x.entity_id === id); return r ? r.name : id; };
+    const canWrite = (id) => { const r = rows.find((x) => x.entity_id === id); return !!(r && r.can_write); };
+    const value = a.mode === "none" ? "none" : (a.mode === "chosen" ? String(a.chosen || "") : "");
+    const ids = stored.slice();
+    if (a.mode === "chosen" && a.chosen && !ids.includes(a.chosen)) ids.push(a.chosen);
+    const busy = this._busy === "src_save:announce_calendar";
+    const locked = this._srcReadOnly();
+    const opt = (v, label, off) => `<option value="${this._esc(v)}" ${v === value ? "selected" : ""} ${off ? "disabled" : ""}>${this._esc(label)}</option>`;
+    let said;
+    if (a.active) {
+      said = `New announcements go on ${this._esc(name(a.active))}. Every other calendar is only read.`;
+    } else if (a.mode === "none") {
+      said = "Every calendar is only read, so announcements can't be scheduled by conversation.";
+    } else if (a.mode === "auto") {
+      said = a.problem === "several_standard"
+        ? "More than one selected calendar is named “ParlorWave Announcements”, so none is written to. Choose one."
+        : "No selected calendar is named “ParlorWave Announcements”, so every calendar is only read. Choose the one announcements go on.";
+    } else {
+      said = {
+        not_selected: `${this._esc(name(a.chosen))} isn't ticked under Calendars, so nothing is written to it. Tick it and save.`,
+        missing: `${this._esc(name(a.chosen))} isn't in Home Assistant any more, so nothing is written to it.`,
+        no_create: `${this._esc(name(a.chosen))} doesn't let ParlorWave add events, so nothing is written to it. A Local Calendar does.`,
+      }[a.problem] || "Nothing is written to any calendar right now.";
+    }
+    return `
+      <div class="spk-line">
+        <select id="ann-cal" aria-label="Announcements calendar" ${busy || locked ? "disabled" : ""}>
+          ${opt("", "Automatic: a calendar named ParlorWave Announcements")}
+          ${ids.map((id) => opt(id, canWrite(id) ? name(id) : `${name(id)} (can't add events)`, !canWrite(id) && id !== value)).join("")}
+          ${opt("none", "None: every calendar is only read")}
+        </select>
+      </div>
+      <div class="hint">${said}</div>
+      ${this._srcDirty.calendars ? `<div class="hint">Save the calendars above first; this list shows the saved ones.</div>` : ""}
+      ${locked ? `<div class="hint">Only a Home Assistant administrator can change this.</div>` : ""}`;
+  }
+
+  async _saveAnnounceCalendar(v) {
+    this._busy = "src_save:announce_calendar"; this._clearNotice(); this._render();
+    try {
+      const data = await this._ws("parlorwave_radio/context_sources_set",
+        { weather: null, calendars: null, announcement_calendar: String(v || "") });
+      this._sources = { at: Date.now(), data };
+      this._srcDraft = this._srcDraftFrom(data, this._srcDraft);
+      const a = (data && data.announcement_calendar) || {};
+      const rows = ((data && data.calendars) || {}).entities || [];
+      const r = rows.find((x) => x.entity_id === a.active);
+      this._setNotice(true, a.active ? `Saved. New announcements go on ${r ? r.name : a.active}.`
+        : "Saved. Every calendar is only read.");
+      this._announcements = null;
+      this._fetchReadiness();
+    } catch (e) {
+      this._setNotice(false, "The announcements calendar was not saved. Nothing has changed.");
+    }
+    this._busy = null;
+    this._render();
   }
 
   /* The allow-list itself: one checkbox per Music Assistant output, saved
@@ -17570,6 +18769,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
     if ("weather" in ds) return { wx: ds.weather };
     if (ds.cal) return { cal: ds.cal };
     if (ds.fpChoice) return { fp: ds.fpChoice };
+    if (ds.agAct) return { ag: [ds.agGroup, ds.agId, ds.agAct] };
     const up = el.parentNode;
     if (el.tagName === "SUMMARY" && up && up.classList) {
       if (up.classList.contains("st-adv")) return { sel: ".st-adv > summary" };
@@ -17595,6 +18795,10 @@ class ParlorwaveRadioPanel extends HTMLElement {
       else if ("wx" in k) el = find("[data-weather]", "weather", k.wx);
       else if (k.cal) el = find("[data-cal]", "cal", k.cal);
       else if (k.fp) el = find("[data-fp-choice]", "fpChoice", k.fp);
+      else if (k.ag) {
+        el = Array.from(root.querySelectorAll("[data-ag-act]") || []).find((b) => b.dataset
+          && b.dataset.agGroup === k.ag[0] && b.dataset.agId === k.ag[1] && b.dataset.agAct === k.ag[2]) || null;
+      }
       else if (k.sel) el = root.querySelector(k.sel);
     } catch (_) { el = null; }
     if (!el || typeof el.focus !== "function" || el.disabled) return;
@@ -17924,6 +19128,12 @@ class ParlorwaveRadioPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("[data-fp-choice]").forEach((b) =>
       b.addEventListener("click", () => this._setFaceplate(b.dataset.fpChoice)));
     on("btn-toggle-eyes", () => this._toggleEyes());
+    on("btn-voice-control", () => {
+      const d = this._sources && this._sources.data;
+      this._saveVoiceControl(!(d && d.voice_control && d.voice_control.enabled));
+    });
+    on("btn-library-additions", () =>
+      this._saveLibraryAdditions(!(this._knowledge && this._knowledge.library_additions)));
     on("notice-close", () => { this._clearNotice(); this._render(); });
     // A banner being read is not taken away: pointer or focus on it holds
     // its clock, leaving gives it the rest (at least NOTICE_RESUME_MIN_MS).
@@ -18447,6 +19657,7 @@ class ParlorwaveRadioPanel extends HTMLElement {
       else this._fetchDiagDetail(id);
     });
     each("[data-diag-inspect]", "click", (b) => this._diagInspect(b.dataset.diagInspect));
+    each("[data-break-listen]", "click", (b) => this._listenBreak(b.dataset.breakListen));
     on("ready-steps", () => { this._readyStepsOpen = !this._readyStepsOpen; this._render(); });
     // Extras: recorded on toggle, not re-rendered (Station's Advanced does
     // the same), so the next rebuild keeps it as the person left it.
@@ -18752,6 +19963,35 @@ class ParlorwaveRadioPanel extends HTMLElement {
     on("wx-reset", () => this._resetSources("weather"));
     on("cal-save", () => this._saveSources("calendars"));
     on("cal-reset", () => this._resetSources("calendars"));
+    const annCal = this.shadowRoot.getElementById("ann-cal");
+    if (annCal) annCal.addEventListener("change", () => this._saveAnnounceCalendar(annCal.value));
+    // What's planned: a row's buttons, the one question, and its answer
+    this.shadowRoot.querySelectorAll("[data-ag-act]").forEach((b) =>
+      b.addEventListener("click", () =>
+        this._agendaPress(b.dataset.agGroup, b.dataset.agId, b.dataset.agAct)));
+    on("ag-normal", () => this._agendaSend("*", "*", "back_to_normal", false));
+    on("ag-yes", () => this._agendaAnswer(true));
+    on("ag-no", () => this._agendaAnswer(false));
+    on("ag-said-close", () => { this._agendaAct.said = null; this._render(); });
+    const agEdit = this.shadowRoot.getElementById("ag-edit-text");
+    if (agEdit) {
+      agEdit.addEventListener("input", () => { if (this._agendaAct.edit) this._agendaAct.edit.text = agEdit.value; });
+      agEdit.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") { ev.preventDefault(); this._agendaEditSave(); }
+        if (ev.key === "Escape") { this._agendaAct.edit = null; this._render(); }
+      });
+    }
+    on("ag-edit-save", () => this._agendaEditSave());
+    on("ag-edit-keep", () => {
+      const ed = this._agendaAct.edit;
+      this._agendaAct.edit = null;
+      if (ed) this._focusNext = { ag: [ed.group, ed.id, "edit"] };
+      this._render();
+    });
+    this.shadowRoot.querySelectorAll("[data-ag-say]").forEach((b) =>
+      b.addEventListener("click", () => this._agendaSay(Number(b.dataset.agSay), Number(b.dataset.agChoice))));
+    this.shadowRoot.querySelectorAll("[data-ag-dismiss]").forEach((b) =>
+      b.addEventListener("click", () => this._agendaDismiss(Number(b.dataset.agDismiss))));
     // A route to another Parlorwave screen is a jump, not a link: it moves
     // this panel rather than reloading Home Assistant around it.
     this.shadowRoot.querySelectorAll("[data-goto]").forEach((b) =>

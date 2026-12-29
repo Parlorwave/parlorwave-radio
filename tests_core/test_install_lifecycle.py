@@ -459,40 +459,107 @@ def _integration_version() -> str:
     return json.loads(manifest.read_text())["version"]
 
 
-async def test_a_mismatched_addon_release_is_reported(hass, backend):
-    """The integration and the add-on are released together and must match;
-    an add-on left on another release is a Repairs issue, not silence."""
-    backend.version = "0.1.0-alpha.1"
+def _issue(hass, key):
+    return ir.async_get(hass).async_get_issue(DOMAIN, key)
+
+
+COMPAT_ISSUES = ("addon_too_old", "integration_too_old", "addon_version_mismatch")
+
+
+def _raised(hass):
+    return [key for key in COMPAT_ISSUES if _issue(hass, key) is not None]
+
+
+async def test_an_alpha_6_addon_asks_for_an_addon_update(hass, backend):
+    """Integration updated first: the add-on is still Alpha 6 (a release, no
+    contract level). A Repairs warning names the add-on as the piece to
+    update, never blocks, and clears on the restart or reload after the
+    add-on is updated -- the documented timing (the issue's own text)."""
+    backend.version = "0.1.0-alpha.6"
     entry = installed_entry(hass)
     await setup(hass, entry)
-    assert entry.state is ConfigEntryState.LOADED, "a mismatch never blocks"
-    issue = ir.async_get(hass).async_get_issue(DOMAIN, "addon_version_mismatch")
-    assert issue is not None
-    assert issue.translation_placeholders["addon_version"] == "0.1.0-alpha.1"
+    assert entry.state is ConfigEntryState.LOADED, "an old add-on never blocks"
+    assert _raised(hass) == ["addon_too_old"]
+    issue = _issue(hass, "addon_too_old")
+    assert issue.severity is ir.IssueSeverity.WARNING
+    assert issue.translation_placeholders["addon_version"] == "0.1.0-alpha.6"
     assert issue.translation_placeholders["integration_version"] == _integration_version()
-    backend.version = _integration_version()
-    # The documented timing (README "Update the add-on too", the issue's own
-    # text): the versions are compared when Home Assistant STARTS the entry.
-    # An updated add-on alone -- the coordinator reconnecting to it -- does
-    # not clear the notice; a restart or a reload does.
+    backend.version, backend.api, backend.api_min = "0.7.0", 2, 2
+    # The coordinator reconnecting to the updated add-on does not judge
+    # again; a restart or a reload does.
     await hass.data[DOMAIN][entry.entry_id].async_refresh()
     await hass.async_block_till_done()
-    assert ir.async_get(hass).async_get_issue(DOMAIN, "addon_version_mismatch") is not None
+    assert _raised(hass) == ["addon_too_old"]
     await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
-    assert ir.async_get(hass).async_get_issue(DOMAIN, "addon_version_mismatch") is None
+    assert _raised(hass) == []
     await unload_all(hass)
+
+
+async def test_an_addon_that_no_longer_serves_this_integration(hass, backend):
+    """Add-on updated first, past what this integration speaks: the warning
+    names the integration, and goes once the add-on is one it can use."""
+    backend.version, backend.api, backend.api_min = "0.9.0", 4, 3
+    entry = installed_entry(hass)
+    await setup(hass, entry)
+    assert entry.state is ConfigEntryState.LOADED
+    assert _raised(hass) == ["integration_too_old"]
+    assert _issue(hass, "integration_too_old").translation_placeholders == {
+        "addon_version": "0.9.0", "integration_version": _integration_version()}
+    backend.api_min = 2
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _raised(hass) == []
+    await unload_all(hass)
+
+
+@pytest.mark.parametrize("version", ["0.7.0", "0.7.1", "0.8.3", "0.1.0-alpha.6"])
+async def test_a_different_release_on_the_same_contract_raises_nothing(hass, backend,
+                                                                       version):
+    """A maintenance release of either piece: releases differ, the contract
+    overlaps, there is nothing to tell anyone."""
+    backend.version, backend.api, backend.api_min = version, 2, 2
+    entry = installed_entry(hass)
+    await setup(hass, entry)
+    assert _raised(hass) == []
+    await unload_all(hass)
+
+
+async def test_the_alpha_6_warning_is_withdrawn_after_the_update(hass, backend):
+    """An installation updated from Alpha 6 may still carry Alpha 6's own
+    "versions differ" issue (the add-on went first). This integration never
+    raises it, and withdraws it when it starts."""
+    ir.async_create_issue(hass, DOMAIN, "addon_version_mismatch", is_fixable=False,
+                          severity=ir.IssueSeverity.WARNING,
+                          translation_key="addon_version_mismatch",
+                          translation_placeholders={"addon_version": "0.7.0",
+                                                    "integration_version": "0.1.0-alpha.6"})
+    backend.version, backend.api, backend.api_min = "0.7.0", 2, 2
+    entry = installed_entry(hass)
+    await setup(hass, entry)
+    assert _raised(hass) == []
+    await unload_all(hass)
+
+
+async def test_removing_the_entry_leaves_no_compatibility_issue(hass, backend):
+    backend.version = "0.1.0-alpha.6"
+    entry = installed_entry(hass)
+    await setup(hass, entry)
+    assert _raised(hass) == ["addon_too_old"]
+    await hass.config_entries.async_remove(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _raised(hass) == []
 
 
 @pytest.mark.parametrize("reported", [None, "0.1.0-alpha.1-dev.3", "0.0.0-dev"])
 async def test_unknown_or_development_versions_raise_nothing(hass, backend, reported):
-    """A backend from before version reporting, or a development build,
-    cannot be judged: nothing is raised."""
+    """A backend from before version reporting, or an unlevelled development
+    build, cannot be judged: nothing is raised."""
     backend.version = reported
     entry = installed_entry(hass)
     await setup(hass, entry)
     assert entry.state is ConfigEntryState.LOADED
-    assert ir.async_get(hass).async_get_issue(DOMAIN, "addon_version_mismatch") is None
+    assert _raised(hass) == []
     await unload_all(hass)
 
 

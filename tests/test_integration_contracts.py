@@ -94,11 +94,32 @@ class Sources(unittest.TestCase):
         const = (ROOT / "const.py").read_text()
         init = (ROOT / "__init__.py").read_text()
         names = re.findall(r'^SERVICE_[A-Z_]+ = "([a-z_]+)"', const, re.M)
-        self.assertEqual(len(names), 12)       # + mix (mix directives), + announce_now, announce_now_cancel
+        # + mix (mix directives), + announce_now, announce_now_cancel; + the
+        # Programming Calendar's three admin services (E6), registered only
+        # while the backend's calendar is on (test_programming_admin_ha);
+        # + assist_request (Universal Voice Control V1)
+        self.assertEqual(len(names), 16)
         self.assertEqual(set(names), set(re.findall(r"(?m)^([a-z_]+):", services)))
         # every registration uses a SERVICE_* constant and unload uses SERVICES
         self.assertNotRegex(init, r'async_register\(\s*DOMAIN, "')
         self.assertIn("for service in SERVICES:", init)
+
+
+    def test_programming_save_policy_declares_exactly_the_fields_it_relays(self):
+        """Owner Q3 (11-30): the scope is part of the service's contract --
+        `player` (a speaker's station) or `all_stations` (every station) --
+        and services.yaml documents exactly what __init__ relays, plus
+        confirm."""
+        services = (ROOT / "services.yaml").read_text()
+        block = services[services.index("\nprogramming_save_policy:"):]
+        block = block[:block.index("\nprogramming_cancel:")]
+        declared = set(re.findall(r"(?m)^    ([a-z_]+):$", block))
+        tree = ast.parse((ROOT / "__init__.py").read_text())
+        relayed = next(ast.literal_eval(n.value) for n in ast.walk(tree)
+                       if isinstance(n, ast.Assign) and any(
+                           getattr(x, "id", "") == "PROGRAMMING_POLICY_FIELDS" for x in n.targets))
+        self.assertEqual(declared, set(relayed) | {"confirm"})
+        self.assertTrue({"player", "all_stations"} <= declared)
 
 
 class TheWritingModelStaysOptional(unittest.TestCase):
@@ -475,7 +496,9 @@ class PanelSafety(unittest.TestCase):
         calls = re.findall(r"fetch\(\s*([^,]+)", self.js)
         self.assertGreaterEqual(len(calls), 1)
         for call in calls:
-            self.assertRegex(call, r"(VOICE_SAMPLE_PATH|BULLETIN_AUDIO_PATH|DIAG_EXPORT_PATH)",
+            # ... and, since 2026-12-05, Listen Again for a DJ break
+            # (BREAK_AUDIO_PATH): the bulletin's twin, the same credential.
+            self.assertRegex(call, r"(VOICE_SAMPLE_PATH|BULLETIN_AUDIO_PATH|BREAK_AUDIO_PATH|DIAG_EXPORT_PATH)",
                              f"fetch to something other than our own view: {call}")
         self.assertEqual(self.js.count("this._authHeaders()"), len(calls))
         auth = self.js[self.js.index("_authHeaders() {"):]
@@ -490,6 +513,9 @@ class PanelSafety(unittest.TestCase):
             'BULLETIN_AUDIO_URL = "/api/parlorwave_radio/bulletin_audio"',
             (ROOT / "const.py").read_text())
         self.assertIn('VOICE_SAMPLE_URL = "/api/parlorwave_radio/voice_sample"',
+                      (ROOT / "const.py").read_text())
+        self.assertIn('BREAK_AUDIO_PATH = "/api/parlorwave_radio/break_audio"', self.js)
+        self.assertIn('BREAK_AUDIO_URL = "/api/parlorwave_radio/break_audio"',
                       (ROOT / "const.py").read_text())
         self.assertIn('DIAG_EXPORT_PATH = "/api/parlorwave_radio/diagnostics_export"', self.js)
         self.assertIn('DIAGNOSTICS_EXPORT_URL = "/api/parlorwave_radio/diagnostics_export"',

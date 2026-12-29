@@ -1976,7 +1976,7 @@ test("an announcement's wait and outcome appear while the Request Line box keeps
   for (let i = 0; i < 4; i++) await settle();
   assert.ok(ws(el, "announce_request").length === 1, "queued through the scheduler");
   assert.equal(focused(el) && focused(el).id, "rl-text", "the box takes focus back for the next line");
-  assert.match(text(log(el)), /Queued for/);
+  assert.match(text(log(el)), /next break/);
   const gen = root(el).gen;
   type(byId(el, "rl-text"), "and the cake");        // the listener is typing the next line
   for (let round = 0; round < 2; round++) {          // the follower's two-second reads
@@ -1987,10 +1987,10 @@ test("an announcement's wait and outcome appear while the Request Line box keeps
   assert.equal(focused(el) && focused(el).id, "rl-text", "focus stayed in the box");
   assert.equal(root(el).gen, gen, "the box was not rebuilt under the caret");
   assert.equal(el._reqLine.text, "and the cake", "what is being typed is kept");
-  assert.match(text(log(el)), /It's waiting for the news to finish, then it plays\./);
-  assert.match(text(log(el)), /Announced on /);
+  assert.match(text(log(el)), /You're up right after the news\./);
+  assert.match(text(log(el)), /Announcement aired/);
   leave(el);                                          // focus leaves: the whole render follows
-  assert.equal((text(log(el)).match(/Announced on /g) || []).length, 1, "said once, also after the render");
+  assert.equal((text(log(el)).match(/Announcement aired/g) || []).length, 1, "said once, also after the render");
 }));
 
 test("an EMPTY Request Line box keeps focus without holding the screen back (F-05-01, Lab F4)", tracking(async () => {

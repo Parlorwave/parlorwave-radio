@@ -27,3 +27,7 @@ class EntitySelector(_Selector):
 
 class SelectSelector(_Selector):
     pass
+
+
+class BooleanSelector(_Selector):
+    pass

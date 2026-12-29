@@ -111,6 +111,39 @@ class SubmitCommand(unittest.TestCase):
         for kept_back in ("payload", "session_id", "payload_sha", "state", "created_at"):
             self.assertNotIn(kept_back, result)
 
+    def test_owner_1203_the_delivery_is_passed_on_and_bounded(self):
+        # OWNER 12-03: ANNOUNCE NOW interrupts ("now"), a plain ANNOUNCE waits
+        # for the next break between songs ("next"); absent is what an older
+        # panel meant ("now"), and is not sent
+        for delivery in ("now", "next"):
+            t = RequestTransport()
+            hass = setup(t)
+            ws(hass, "announce_request", {"text": "Hi.", "request_id": RID, "delivery": delivery})
+            self.assertEqual(t.req_calls[0]["json"],
+                             {"text": "Hi.", "request_id": RID, "delivery": delivery})
+        self.assertIn('vol.Optional("delivery"): vol.In(("now", "next"))', INIT)
+        self.assertIn('"delivery"', INIT[INIT.index("ANNOUNCE_REQUEST_VIEW"):][:300])
+
+    def test_alpha7_plan_and_carrier_pass_through_and_may_be_absent(self):
+        # an additive pair: `plan` while the line is live, `carrier` once aired
+        for plan in ("on_air_now", "after_speech", "dj_break", "song_boundary", "after_news"):
+            hass = setup(RequestTransport(view=dict(VIEW, plan=plan, delivery="next")))
+            result, _ = ws(hass, "announce_request", {"text": "Hi.", "request_id": RID})
+            self.assertEqual((result["plan"], result["delivery"]), (plan, "next"))
+            status, _ = ws(hass, "announce_request_status", {"announcement_id": OID})
+            self.assertEqual(status["plan"], plan)
+        hass = setup(RequestTransport(view=dict(VIEW, phase="aired", carrier="dj_break")))
+        status, _ = ws(hass, "announce_request_status", {"announcement_id": OID})
+        self.assertEqual(status["carrier"], "dj_break")
+        self.assertNotIn("plan", status)
+        hass = setup(RequestTransport())     # an older add-on sends neither
+        result, _ = ws(hass, "announce_request", {"text": "Hi.", "request_id": RID})
+        self.assertNotIn("plan", result)
+        self.assertNotIn("carrier", result)
+        view = INIT[INIT.index("ANNOUNCE_REQUEST_VIEW"):][:400]
+        self.assertIn('"plan"', view)
+        self.assertIn('"carrier"', view)
+
     def test_a_refusal_is_an_answer(self):
         for status, reason in ((403, "disabled"), (409, "busy"), (422, "no_active_station"),
                                (400, "too_long")):

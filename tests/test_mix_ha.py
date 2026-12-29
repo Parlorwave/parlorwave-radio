@@ -88,8 +88,12 @@ class PanelDoor(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(result, REPLY)
         posts = [c for c in t.calls if c["path"] == "/mix"]
+        # the panel's caller rides along (E6, OD-A6-01); this fake
+        # connection has no signed-in administrator
         self.assertEqual(posts, [{"method": "POST", "path": "/mix",
-                                  "json": {"text": "add a Christmas song every third song"}}])
+                                  "json": {"text": "add a Christmas song every third song",
+                                           "caller_is_admin": False,
+                                           "caller_source": "panel"}}])
 
     def test_the_command_carries_only_bounded_text(self):
         block = INIT[INIT.index('_command("parlorwave_radio/mix"'):]
@@ -121,7 +125,8 @@ class AssistDoor(unittest.TestCase):
         self.assertEqual(out["reply"], REPLY["reply"])
         self.assertTrue(out["ok"] and out["handled"])
         self.assertEqual([c for c in t.calls if c["path"] == "/mix"][0]["json"],
-                         {"text": "make that every other song"})
+                         {"text": "make that every other song", "caller_is_admin": False,
+                          "caller_source": "assist_unattributed"})
 
     def test_the_same_body_reaches_the_same_route_from_both_doors(self):
         t = MixTransport()
@@ -131,7 +136,10 @@ class AssistDoor(unittest.TestCase):
                                              {"text": "back to normal"},
                                              blocking=True, return_response=True))
         bodies = [c["json"] for c in t.calls if c["path"] == "/mix"]
-        self.assertEqual(bodies, [{"text": "back to normal"}] * 2)
+        # the same words to the same route; only who is asking differs (E6)
+        self.assertEqual([{k: v for k, v in b.items() if not k.startswith("caller_")}
+                          for b in bodies], [{"text": "back to normal"}] * 2)
+        self.assertEqual([b["caller_source"] for b in bodies], ["panel", "assist_unattributed"])
 
     def test_words_not_about_the_mix_get_a_spoken_answer(self):
         t = MixTransport(answer={"handled": False, "ok": False,
@@ -165,7 +173,8 @@ class AssistDoor(unittest.TestCase):
             {"text": "back to normal", "player": "media_player.kitchen"},
             blocking=True, return_response=True))
         self.assertEqual([c for c in t.calls if c["path"] == "/mix"][0]["json"],
-                         {"text": "back to normal", "player": "media_player.kitchen"})
+                         {"text": "back to normal", "player": "media_player.kitchen",
+                          "caller_is_admin": False, "caller_source": "assist_unattributed"})
 
     def test_unload_removes_it(self):
         t = MixTransport()

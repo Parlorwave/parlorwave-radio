@@ -177,9 +177,11 @@ class OptionsFlowTests(unittest.IsolatedAsyncioTestCase):
                                    "headers": {"X-Api-Key": "k"}}])
         self.assertEqual(t.dj["outputs"]["enabled"], [UTILITY, WEB], "persisted, multiple")
         self.assertEqual(t.dj["outputs"]["default_request_output"], WEB)
-        # the entry's options hold the context sources ONLY
+        # the entry's options hold the context sources and the Voice Control
+        # choice (off unless ticked) ONLY
         self.assertEqual(result["data"], {CONF_WEATHER_ENTITY: "weather.home",
-                                          CONF_CALENDAR_ENTITIES: ["calendar.a"]})
+                                          CONF_CALENDAR_ENTITIES: ["calendar.a"],
+                                          "voice_control": False})
 
     async def test_submit_never_overrides_the_owners_selection(self):
         t = FakeTransport(enabled=[DEN, WEB], selected=WEB)

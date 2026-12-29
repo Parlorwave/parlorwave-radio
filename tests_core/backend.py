@@ -37,10 +37,15 @@ class Response:
 
 class FakeBackend:
     def __init__(self, *, instance_id: str = INSTANCE, api_key: str = ADDON_KEY,
-                 version: str | None = None) -> None:
+                 version: str | None = None, api: int | None = None,
+                 api_min: int | None = None) -> None:
         self.instance_id = instance_id
         self.api_key = api_key
         self.version = version
+        # The contract level and the oldest integration level it serves;
+        # absent (None), like every add-on before levels (Alpha 5 and 6).
+        self.api = api
+        self.api_min = api_min
         self.up = True
         self.calls: list[tuple[str, str]] = []
         self.dj = {"enabled": False,
@@ -62,6 +67,15 @@ class FakeBackend:
             "id": "0123456789abcdef", "request_id": "rl-0123456789abcdef",
             "phase": "queued", "queue_id": "media_player.kitchen",
             "waiting_reason": "news_ahead", "payload": {"never": "passed on"}}
+        # Programming Calendar E6: whether the calendar's admin doors exist
+        # (GET /programming/admin), and the bodies the three services post
+        self.programming_enabled = False
+        self.voice_posts: list[dict[str, Any]] = []
+        self.voice_answer = {"handled": True, "ok": True, "reason": "block_playing",
+                             "reply": "Playing Lumen Row from Pandora."}
+        self.mix_posts: list[dict[str, Any]] = []
+        self.mix_answer = {"handled": False, "reason": "not_a_mix_request", "reply": ""}
+        self.programming_posts: list[tuple[str, dict[str, Any]]] = []
 
     # the injected "session": RadioServiceClient calls this
     async def request(self, method, url, json=None, data=None, headers=None,
@@ -81,6 +95,10 @@ class FakeBackend:
                     "service": "ParlorWave Radio", "deployment": "addon"}
             if self.version is not None:
                 body["version"] = self.version
+            if self.api is not None:
+                body["api"] = self.api
+            if self.api_min is not None:
+                body["api_min"] = self.api_min
             return Response(200, body)
         if path == "/dj/status":
             return Response(200, {"ok": True,
@@ -114,6 +132,23 @@ class FakeBackend:
             return Response(202, dict(self.request_view))
         if path.startswith("/announcements/request/") and method == "GET":
             return Response(200, dict(self.request_view, id=path.rsplit("/", 1)[-1]))
+        # Universal Voice Control V1: play-now, the Request Line, normal radio
+        if path == "/voice/play" and method == "POST":
+            self.voice_posts.append(dict(json or {}))
+            return Response(200, dict(self.voice_answer))
+        if path == "/mix" and method == "POST":
+            self.mix_posts.append(dict(json or {}))
+            return Response(200, dict(self.mix_answer))
+        if path == "/voice/normal" and method == "POST":
+            return Response(200, {"ok": True, "reason": "already_normal",
+                                  "reply": "You're already on your normal radio."})
+        if path == "/programming/admin" and method == "GET":
+            return Response(200, {"ok": True, "enabled": self.programming_enabled})
+        if path.startswith("/programming/") and method == "POST":
+            self.programming_posts.append((path, dict(json or {})))
+            return Response(200, {"ok": True, "reason": None,
+                                  "stored": bool((json or {}).get("confirm")),
+                                  "read_back": "a read-back", "policy": {"id": "pc_0001"}})
         return Response(200, {"ok": True, "settings": {}})
 
     def count(self, path: str) -> int:

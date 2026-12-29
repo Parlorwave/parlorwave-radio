@@ -12,7 +12,7 @@
  *   - the send is parlorwave_radio/announce_request with one request_id per
  *     typed line, reused only for the one retry; never the service, never
  *     urgent, no News/DJ pre-check (the add-on queues it behind them);
- *   - accepted is said as QUEUED; each wait is said once; "Announced on …"
+ *   - accepted is said briefly and truthfully; each change is said once; "Announcement aired"
  *     ONLY when the add-on reports it aired; every other ending said for
  *     what it is; following bounded, and stopped when the panel goes away.
  *
@@ -106,7 +106,7 @@ const QUEUED = { id: OID, request_id: "rl-x", phase: "queued", queue_id: HOUSE_Q
  * with, or a function of the attempt number); `statuses` are
  * announce_request_status's answers in order (the last one repeats). */
 function rlPanel({ submit = QUEUED, statuses = [{ ...QUEUED, phase: "aired", aired_at: "t" }],
-                   sw = "on" } = {}) {
+                   sw = "on", mix = NOT_MIX } = {}) {
   timers = [];
   const el = new PanelClass();
   el._render = () => {};
@@ -124,7 +124,9 @@ function rlPanel({ submit = QUEUED, statuses = [{ ...QUEUED, phase: "aired", air
       const s = statuses[Math.min(polled++, statuses.length - 1)];
       return s instanceof Error ? Promise.reject(s) : Promise.resolve(s);
     }
-    if (type === "parlorwave_radio/mix") return Promise.resolve(NOT_MIX);
+    if (type === "parlorwave_radio/mix") {
+      return mix instanceof Error ? Promise.reject(mix) : Promise.resolve(typeof mix === "function" ? mix(extra) : mix);
+    }
     return Promise.resolve({});
   };
   el._rlSpeakerName = () => "All Rooms group";
@@ -160,7 +162,7 @@ test("the explicit forms are announcements; the lead-in goes and the words stay"
     ["can you tell everyone the game is on?", "The game is on"],
   ];
   for (const [text, message] of rows) {
-    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false }, text);
+    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false, immediate: false }, text);
     assert.equal(rlIntent(text).kind, "announce", text);
   }
 });
@@ -176,7 +178,7 @@ test("OWNER 11-18 (8): times inside the words are content, announced now as type
     ["let everyone know practice is every Tuesday", "Practice is every Tuesday"],
   ];
   for (const [text, message] of rows) {
-    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false }, text);
+    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false, immediate: false }, text);
   }
 });
 
@@ -188,7 +190,7 @@ test("OWNER 11-18 (9): remind everyone without a delivery time is an announcemen
     ["remind everyone to feed the cat at 6", "Feed the cat at 6"],
   ];
   for (const [text, message] of rows) {
-    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false }, text);
+    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false, immediate: false }, text);
   }
 });
 
@@ -211,7 +213,7 @@ test("only explicit scheduling intent is scheduling: a delivery time before the 
 
 test("no words is still an announcement, asking for the words", () => {
   for (const text of ["tell everyone", "announce", "let everyone know", "remind everyone"]) {
-    assert.deepEqual(rlAnnounce(text), { kind: "announce", message: "", timed: false }, text);
+    assert.deepEqual(rlAnnounce(text), { kind: "announce", message: "", timed: false, immediate: false }, text);
   }
 });
 
@@ -256,16 +258,17 @@ test("THE OWNER'S EXAMPLE: queued through the scheduler, said as queued, then an
   await say(el, "Hey DJ, tell everyone dinner's ready");
   const [[, body]] = sent(el, "parlorwave_radio/announce_request");
   assert.equal(body.text, "Dinner's ready");
+  assert.equal(body.delivery, "next", "a plain announcement waits for a break between songs");
   assert.match(body.request_id, /^rl-[0-9a-f]{16}$/);
   assert.equal(sent(el, "call_service").length, 0, "never the announce_now service directly");
   assert.equal(sent(el, "parlorwave_radio/mix").length, 0, "the mix reader never hears it");
   assert.equal(lastDj(el).text,
-    "Queued for All Rooms group. It plays as soon as nothing else is on the air; I'll say when it has played.");
+    "Got it \u2014 that'll go out at the next break.");
   await run(2100);
   await run(2100);
-  assert.ok(!djLines(el).some((m) => /Announced/.test(m.text)), "nothing claimed while queued or sending");
+  assert.ok(!djLines(el).some((m) => /^Announcement aired/.test(m.text)), "nothing claimed while queued or sending");
   await run(2100);
-  assert.equal(lastDj(el).text, "Announced on All Rooms group.");
+  assert.equal(lastDj(el).text, "Announcement aired.");
   const before = sent(el, "parlorwave_radio/announce_request_status").length;
   await run(10000);
   assert.equal(sent(el, "parlorwave_radio/announce_request_status").length, before, "it stops at the outcome");
@@ -279,9 +282,9 @@ test("each wait is said once, in words, while it waits", async () => {
   await say(el, "tell everyone dinner's ready");
   for (let i = 0; i < 5; i++) await run(2100);
   const lines = djLines(el).map((m) => m.text);
-  assert.equal(lines.filter((t) => t === "It's waiting for the news to finish, then it plays.").length, 1);
-  assert.equal(lines.filter((t) => t === "It's waiting for the DJ to finish, then it plays.").length, 1);
-  assert.equal(lines[lines.length - 1], "Announced on All Rooms group.");
+  assert.equal(lines.filter((t) => t === "You're up right after the news.").length, 1);
+  assert.equal(lines.filter((t) => t === "Got it \u2014 that'll go out at the next break.").length, 2, "said at submit, and again once the news wait is over");
+  assert.equal(lines[lines.length - 1], "Announcement aired.");
 });
 
 test("an Endless Mix wait is said with what the listener can do", async () => {
@@ -291,7 +294,7 @@ test("an Endless Mix wait is said with what the listener can do", async () => {
   await say(el, "tell everyone dinner's ready");
   await run(2100);
   await run(2100);
-  assert.equal(lastDj(el).text, "It didn't play: the Endless Mix was still on when its ten minutes ran out, so it was dropped.");
+  assert.equal(lastDj(el).text, "Dropped: the Endless Mix was still on after ten minutes.");
 });
 
 test("R-1: a mix whose pause is unverified is waited on and said plainly, then expires", async () => {
@@ -301,41 +304,41 @@ test("R-1: a mix whose pause is unverified is waited on and said plainly, then e
   await say(el, "tell everyone dinner's ready");
   await run(2100);
   await run(2100);
-  assert.equal(lastDj(el).text, "It didn't play: the Endless Mix was still on when its ten minutes ran out, so it was dropped.");
+  assert.equal(lastDj(el).text, "Dropped: the Endless Mix was still on after ten minutes.");
   const waited = rlPanel({ statuses: [{ ...QUEUED, waiting_reason: "dynamic_queue_unverified" },
                                       { ...QUEUED, phase: "aired" }] });
   await say(waited, "tell everyone dinner's ready");
   await run(2100);
-  assert.ok(djLines(waited).some((m) => m.text === "It's waiting: an announcement can't safely pause Music Assistant's "
-    + "Endless Mix yet. Start an album, a playlist or a station within ten minutes and it plays then."));
+  assert.ok(djLines(waited).some((m) => m.text === "Waiting on the Endless Mix; I can't safely pause it yet. "
+    + "Start an album, playlist or station within ten minutes and it goes out."));
   await run(2100);
-  assert.equal(lastDj(waited).text, "Announced on All Rooms group.");
+  assert.equal(lastDj(waited).text, "Announcement aired.");
 });
 
 test("every ending is said for what it is", async () => {
   const cases = [
-    [{ phase: "failed", expire_reason: "now_failed:render_failed", reason: "render_failed" }, "It didn't play: the voice couldn't speak it."],
-    [{ phase: "failed", expire_reason: "now_failed:ma_refused", reason: "ma_refused" }, "It didn't play: Music Assistant couldn't play it."],
-    [{ phase: "failed", expire_reason: "now_refused:busy", reason: "busy" }, "It didn't play: three announcements were already waiting for that speaker."],
-    [{ phase: "failed", expire_reason: "now_refused:disabled", reason: "disabled" }, "It didn't play: Announce Now was switched off before it started."],
-    [{ phase: "failed", expire_reason: "now_failed:boom", reason: "boom" }, "It didn't play: something went wrong on my side."],
-    [{ phase: "unconfirmed", expire_reason: "unconfirmed_after_insert" }, "I can't confirm it played. Music Assistant may have played it; it won't be sent again."],
-    [{ phase: "cancelled", expire_reason: "now_disabled" }, "It was cancelled before it played: Announce Now was switched off."],
-    [{ phase: "cancelled", expire_reason: "now_cancelled:operator" }, "It was cancelled before it played."],
-    [{ phase: "expired", expire_reason: "news_ahead" }, "It didn't play: the news was still on when its ten minutes ran out, so it was dropped."],
-    [{ phase: "expired", expire_reason: "break_ahead" }, "It didn't play: the DJ was still on when its ten minutes ran out, so it was dropped."],
-    [{ phase: "expired", expire_reason: "session_changed" }, "It didn't play: the music on All Rooms group changed before it could, so it was dropped."],
-    [{ phase: "expired", expire_reason: "now_late" }, "It didn't play: it waited too long to start, so it was dropped."],
-    [{ phase: "expired", expire_reason: "dynamic_queue_unverified" }, "It didn't play: the Endless Mix was still on when its ten minutes ran out, so it was dropped."],
-    [{ phase: "expired", expire_reason: "queue_unreadable" }, "It didn't play: I couldn't read what the speaker was playing before its ten minutes ran out, so it was dropped."],
-    [{ phase: "expired", expire_reason: "program_check_failed" }, "It didn't play: I couldn't tell whether the news or the DJ was on before its ten minutes ran out, so it was dropped."],
+    [{ phase: "failed", expire_reason: "now_failed:render_failed", reason: "render_failed" }, "Couldn't air it: the voice couldn't speak it."],
+    [{ phase: "failed", expire_reason: "now_failed:ma_refused", reason: "ma_refused" }, "Couldn't air it: Music Assistant couldn't play it."],
+    [{ phase: "failed", expire_reason: "now_refused:busy", reason: "busy" }, "Couldn't air it: three announcements were already waiting."],
+    [{ phase: "failed", expire_reason: "now_refused:disabled", reason: "disabled" }, "Couldn't air it: Announce Now was switched off before it started."],
+    [{ phase: "failed", expire_reason: "now_failed:boom", reason: "boom" }, "Couldn't air it: something went wrong on my side."],
+    [{ phase: "unconfirmed", expire_reason: "unconfirmed_after_insert" }, "I can't confirm it aired. Music Assistant may have played it; it won't be sent again."],
+    [{ phase: "cancelled", expire_reason: "now_disabled" }, "Cancelled: Announce Now was switched off."],
+    [{ phase: "cancelled", expire_reason: "now_cancelled:operator" }, "Cancelled before it aired."],
+    [{ phase: "expired", expire_reason: "news_ahead" }, "Dropped: the news ran past its ten minutes."],
+    [{ phase: "expired", expire_reason: "break_ahead" }, "Dropped: a DJ break ahead of it never cleared in ten minutes."],
+    [{ phase: "expired", expire_reason: "session_changed" }, "Dropped: the music on All Rooms group changed before it could air."],
+    [{ phase: "expired", expire_reason: "now_late" }, "Dropped: it waited too long to start."],
+    [{ phase: "expired", expire_reason: "dynamic_queue_unverified" }, "Dropped: the Endless Mix was still on after ten minutes."],
+    [{ phase: "expired", expire_reason: "queue_unreadable" }, "Dropped: I couldn't read what the speaker was playing in ten minutes."],
+    [{ phase: "expired", expire_reason: "program_check_failed" }, "Dropped: I couldn't tell whether the news or the DJ was on in ten minutes."],
   ];
   for (const [rec, text] of cases) {
     const el = rlPanel({ statuses: [{ ...QUEUED, ...rec }] });
     await say(el, "tell everyone dinner's ready");
     await run(2100);
     assert.equal(lastDj(el).text, text, JSON.stringify(rec));
-    assert.ok(!djLines(el).some((m) => /Announced/.test(m.text)), `${rec.phase} is never announced`);
+    assert.ok(!djLines(el).some((m) => /^Announcement aired/.test(m.text)), `${rec.phase} is never announced`);
   }
 });
 
@@ -344,9 +347,9 @@ test("a queue the DJ is not on is not named", async () => {
                        statuses: [{ ...QUEUED, queue_id: "elsewhere", phase: "aired" }] });
   el._isSelectedOutput = () => false;
   await say(el, "tell everyone dinner's ready");
-  assert.match(lastDj(el).text, /^Queued for the station's speaker\./);
+  assert.match(lastDj(el).text, /^Got it/);
   await run(2100);
-  assert.equal(lastDj(el).text, "Announced on the station's speaker.");
+  assert.equal(lastDj(el).text, "Announcement aired.");
 });
 
 // ======================================================================
@@ -366,7 +369,7 @@ test("a lost connection is retried ONCE with the same request_id", async () => {
   const ids = sent(el, "parlorwave_radio/announce_request").map(([, b]) => b.request_id);
   assert.equal(ids.length, 2);
   assert.equal(ids[0], ids[1]);
-  assert.match(lastDj(el).text, /^Queued for/);
+  assert.equal(lastDj(el).text, "Got it \u2014 that'll go out at the next break.");
 });
 
 test("twice lost: said plainly, and not sent a third time", async () => {
@@ -380,24 +383,55 @@ test("the same words already waiting, or a replayed line, are followed and not q
   for (const extra of [{ duplicate_of: OID }, { replayed: true }]) {
     const el = rlPanel({ submit: { ...QUEUED, ...extra } });
     await say(el, "tell everyone dinner's ready");
-    assert.equal(lastDj(el).text, "Those words are already queued for All Rooms group. I'll say when they've played.");
+    assert.equal(lastDj(el).text, "Those words are already lined up. I'll say when they've aired.");
   }
   const done = rlPanel({ submit: { ...QUEUED, phase: "aired", replayed: true } });
   await say(done, "tell everyone dinner's ready");
-  assert.equal(lastDj(done).text, "Announced on All Rooms group.", "a replay of one that aired says so, once");
+  assert.equal(lastDj(done).text, "Announcement aired.", "a replay of one that aired says so, once");
 });
 
 // ======================================================================
 // 4. NOTHING QUEUED
 // ======================================================================
-test("a delivery time: scheduling is a later update, and nothing is queued or scheduled", async () => {
-  for (const text of ["at 6, tell everyone dinner's ready", "remind everyone tomorrow to bring a coat"]) {
-    const el = rlPanel();
+test("a delivery time: the add-on reads it (12-07) and its answer is said; nothing is queued here", async () => {
+  const scheduled = { handled: true, ok: true, reason: null, reply: "Scheduled: “Dinner's ready” tonight at 6:00 PM." };
+  for (const text of ["at 6, tell everyone dinner's ready", "remind everyone tomorrow to bring a coat",
+                      "announce dinner at six tonight"]) {
+    const el = rlPanel({ mix: scheduled });
     await say(el, text);
-    assert.equal(lastDj(el).text, "Scheduling announcements from here comes in a later update, so nothing was announced. "
-      + "To announce it now, say it without the time.");
-    NOTHING_SENT(el);
+    assert.equal(lastDj(el).text, scheduled.reply, text);
+    assert.deepEqual(sent(el, "parlorwave_radio/mix").map(([, m]) => m.text), [text], "the sentence as typed");
+    assert.equal(sent(el, "parlorwave_radio/announce_request").length, 0, "nothing queued");
   }
+});
+
+test("a time that is the words: the add-on says announce_now and it goes out as typed", async () => {
+  const el = rlPanel({ mix: { handled: true, ok: false, reason: "announce_untimed", announce_now: true,
+                              message: "The store closes at 9", reply: "x" } });
+  await say(el, "tell everyone the store closes at 9");
+  const [[, body]] = sent(el, "parlorwave_radio/announce_request");
+  assert.equal(body.text, "The store closes at 9");
+});
+
+test("an older add-on, or none: a timed one is never announced now; an untimed one still goes", async () => {
+  const old = rlPanel();                                   // the mix door does not take it
+  await say(old, "at 6, tell everyone dinner's ready");
+  assert.match(lastDj(old).text, /needs the ParlorWave Radio update/);
+  assert.equal(sent(old, "parlorwave_radio/announce_request").length, 0);
+  const down = rlPanel({ mix: new Error("lost") });
+  await say(down, "at 6, tell everyone dinner's ready");
+  assert.match(lastDj(down).text, /couldn't reach the station/);
+  const words = rlPanel({ mix: new Error("lost") });
+  await say(words, "tell everyone the store closes at 9");
+  assert.equal(sent(words, "parlorwave_radio/announce_request").length, 1);
+});
+
+test("remind the kids ...: the add-on hands back an announcement for now", async () => {
+  const el = rlPanel({ mix: { handled: true, ok: false, reason: "announce_untimed", announce_now: true,
+                              message: "Reminder for the kids: brush your teeth", reply: "x" } });
+  await say(el, "remind the kids to brush your teeth");
+  const [[, body]] = sent(el, "parlorwave_radio/announce_request");
+  assert.equal(body.text, "Reminder for the kids: brush your teeth");
 });
 
 test("no words: asked for, nothing queued", async () => {
@@ -407,21 +441,24 @@ test("no words: asked for, nothing queued", async () => {
   NOTHING_SENT(el);
 });
 
-test("the switch off: said, with where it is, and nothing queued", async () => {
+test("the switch off: an ANNOUNCE NOW is said refused, with where it is, and nothing queued", async () => {
   const el = rlPanel({ sw: "off" });
-  await say(el, "tell everyone dinner's ready");
-  assert.equal(lastDj(el).text, "Announce Now is switched off in Settings, so nothing was announced. "
+  await say(el, "ANNOUNCE NOW dinner's ready");
+  assert.equal(lastDj(el).text, "Announce Now is switched off, so nothing went out. "
     + "It's the “Announce now” switch on the ParlorWave Radio device.");
   NOTHING_SENT(el);
 });
 
 test("each refusal from the add-on is said plainly and not retried", async () => {
   const cases = {
-    disabled: "Announce Now is switched off in Settings, so nothing was announced. It's the “Announce now” switch on the ParlorWave Radio device.",
-    announcements_disabled: "Announcements are switched off in Settings, so nothing was announced.",
-    busy: "Three announcements are already waiting. Try again in a moment. Nothing was announced.",
-    no_active_station: "Nothing is playing for the DJ right now, so there's no speaker to announce on. Nothing was announced.",
-    too_long: "That's too long to announce. Keep it under 240 characters. Nothing was announced.",
+    disabled: "Announce Now is switched off, so nothing went out. It's the “Announce now” switch on the ParlorWave Radio device.",
+    announcements_disabled: "Announcements are switched off in Settings, so nothing went out.",
+    busy: "Three announcements are already waiting. Try again in a moment.",
+    no_active_station: "Nothing is playing for the DJ yet, so there's nowhere to announce.",
+    too_long: "That's too long to announce. Keep it under 240 characters.",
+    // v0.7.0: a remembered speaker that is paused or no longer chosen -- never another speaker
+    dj_speaker_not_playing: "The DJ is on a speaker that isn't playing right now, so nothing went out. It never goes to another speaker instead. If you moved the music, the DJ keeps the paused speaker for up to half an hour.",
+    dj_speaker_not_selected: "The DJ is still following a speaker that's no longer one of its chosen speakers, so nothing went out. It never goes to another speaker instead.",
   };
   for (const [reason, text] of Object.entries(cases)) {
     const el = rlPanel({ sw: null, submit: { refused: reason } });
@@ -445,7 +482,7 @@ test("following is bounded: thirteen minutes, then said plainly", async () => {
   const el = rlPanel({ statuses: [QUEUED] });
   await say(el, "tell everyone dinner's ready");
   await run(13 * 60 * 1000 + 5000);
-  assert.equal(lastDj(el).text, "I stopped checking, so I can't say yet whether it played.");
+  assert.equal(lastDj(el).text, "I stopped checking, so I can't say yet whether it aired.");
   const n = sent(el, "parlorwave_radio/announce_request_status").length;
   await run(60000);
   assert.equal(sent(el, "parlorwave_radio/announce_request_status").length, n);
@@ -466,24 +503,79 @@ test("three failed reads in a row: said plainly, and it stops", async () => {
   const el = rlPanel({ statuses: [lost] });
   await say(el, "tell everyone dinner's ready");
   await run(2100 * 3);
-  assert.equal(lastDj(el).text, "I lost track of the announcement, so I can't say whether it played.");
+  assert.equal(lastDj(el).text, "I lost track of the announcement, so I can't say whether it aired.");
 });
 
 // ======================================================================
 // 6. THE CODE
 // ======================================================================
-test("the code: the scheduler's two commands only; never urgent, no calendar, no service, no transport", () => {
+// 12-07: a line with a time is read by the add-on through the mix door
+// (announce_schedule); the integration, never the panel, writes the calendar.
+test("the code: the scheduler's two commands and the mix door only; never urgent, no calendar, no service, no transport", () => {
   const SRC = readFileSync(PANEL, "utf8");
   const door = SRC.slice(SRC.indexOf("  /* --- An announcement, right now (Alpha 5)"),
                          SRC.indexOf("  _rlTell(text, state) {"));
   const code = door.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   assert.deepEqual([...new Set([...code.matchAll(/_ws\("([^"]+)"/g)].map((m) => m[1]))].sort(),
-                   ["parlorwave_radio/announce_request", "parlorwave_radio/announce_request_status"]);
+                   ["parlorwave_radio/announce_request", "parlorwave_radio/announce_request_status",
+                    "parlorwave_radio/mix"]);
   for (const banned of ["urgent", "calendar", "create_event", "call_service", "callService", "_svc(",
                         "media_player", "play_media", "station_live_start", "request_song",
                         "announce_now_status", "news_status"]) {
     assert.ok(!code.includes(banned), `the announcement door mentions ${banned}`);
   }
+});
+
+// ======================================================================
+// OWNER 12-03: "ANNOUNCE NOW This is a test" was spoken as "NOW This
+// is a test", and every typed line -- plain ANNOUNCE too -- interrupted the
+// song. The modifier is a command word, never spoken; only it interrupts.
+// ======================================================================
+test("OWNER 12-03: ANNOUNCE NOW is immediate and NOW is never part of the words", () => {
+  const rows = [
+    ["ANNOUNCE NOW This is a test, this is only a test", "This is a test, this is only a test"],
+    ["ANNOUNCE NOW ParlorWave Radio is available for your home today!", "ParlorWave Radio is available for your home today!"],
+    ["announce now: dinner's ready", "Dinner's ready"],
+    ["Announce right now that the car is here", "The car is here"],
+    ["announce immediately the power is going out", "The power is going out"],
+    ["tell everyone right now that dinner's ready", "Dinner's ready"],
+    ["tell everyone immediately to come downstairs", "Come downstairs"],
+    ["urgent announcement: the dog got out", "The dog got out"],
+    ["ANNOUNCE NOW that the beans are burning", "The beans are burning"],
+  ];
+  for (const [text, message] of rows) {
+    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false, immediate: true }, text);
+  }
+});
+
+test("OWNER 12-03: a plain ANNOUNCE waits, whatever 'now' its words contain", () => {
+  const rows = [
+    ["ANNOUNCE ParlorWave radio is available for your home today! Act now, quantities are unlimited...",
+     "ParlorWave radio is available for your home today! Act now, quantities are unlimited..."],
+    ["announce Now that the Beans are burning!", "Now that the Beans are burning!"],
+    ["tell everyone now is the time to come down", "Now is the time to come down"],
+    ["tell everyone dinner's ready now", "Dinner's ready now"],
+  ];
+  for (const [text, message] of rows) {
+    assert.deepEqual(rlAnnounce(text), { kind: "announce", message, timed: false, immediate: false }, text);
+  }
+});
+
+test("OWNER 12-03: ANNOUNCE NOW is sent for immediate delivery and said as immediate", async () => {
+  const el = rlPanel({ statuses: [QUEUED] });
+  await say(el, "ANNOUNCE NOW This is a test, this is only a test");
+  const [[, body]] = sent(el, "parlorwave_radio/announce_request");
+  assert.equal(body.text, "This is a test, this is only a test");
+  assert.equal(body.delivery, "now");
+  assert.equal(lastDj(el).text, "Going on air now!");
+});
+
+test("OWNER 12-03: with Announce Now switched off a plain ANNOUNCE is still queued, for the next break", async () => {
+  const el = rlPanel({ sw: "off", statuses: [QUEUED] });
+  await say(el, "ANNOUNCE dinner's ready");
+  const [[, body]] = sent(el, "parlorwave_radio/announce_request");
+  assert.equal(body.delivery, "next");
+  assert.equal(lastDj(el).text, "Got it \u2014 that'll go out at the next break.");
 });
 
 // R-B1 (Lab HA OS rehearsal, 11-18): Home Assistant's websocket owns `id`,
@@ -499,7 +591,7 @@ test("R-B1: the status read names the announcement as announcement_id, never id"
   const reads = sent(el, "parlorwave_radio/announce_request_status");
   assert.ok(reads.length >= 2, "followed");
   for (const [, extra] of reads) assert.deepEqual(extra, { announcement_id: OID });
-  assert.equal(lastDj(el).text, "Announced on All Rooms group.");
+  assert.equal(lastDj(el).text, "Announcement aired.");
 });
 
 test("R-B1: no websocket call in the panel sends a field called id", () => {
@@ -522,9 +614,9 @@ test("the same words sent again are ONE announcement: its outcome is said once",
     statuses: [QUEUED, QUEUED, { ...QUEUED, phase: "aired", aired_at: "t" }] });
   await say(el, "tell everyone dinner's ready");
   await say(el, "tell everyone dinner's ready");
-  assert.equal(lastDj(el).text, "Those words are already queued for All Rooms group. I'll say when they've played.");
+  assert.equal(lastDj(el).text, "Those words are already lined up. I'll say when they've aired.");
   for (let i = 0; i < 6; i++) await run(2100);
-  const announced = djLines(el).filter((m) => /^Announced on/.test(m.text));
+  const announced = djLines(el).filter((m) => /^Announcement aired/.test(m.text));
   assert.equal(announced.length, 1, djLines(el).map((m) => m.text).join(" | "));
 });
 
@@ -536,11 +628,11 @@ test("a wait is said once per new reason, and nothing is said as played until it
   await say(el, "tell everyone dinner's ready");
   for (let i = 0; i < 4; i++) await run(2100);
   const said = djLines(el).map((m) => m.text);
-  assert.equal(said.filter((s) => s === "It's waiting for the news to finish, then it plays.").length, 1);
-  assert.equal(said.filter((s) => s === "It's waiting for the DJ to finish, then it plays.").length, 1);
-  assert.ok(!said.some((s) => /Announced/.test(s)), "nothing claimed before aired");
+  assert.equal(said.filter((s) => s === "You're up right after the news.").length, 1);
+  assert.equal(said.filter((s) => s === "Got it \u2014 that'll go out at the next break.").length, 2, "submit, then after the news wait");
+  assert.ok(!said.some((s) => /^Announcement aired/.test(s)), "nothing claimed before aired");
   await run(2100);
-  assert.equal(lastDj(el).text, "Announced on All Rooms group.");
+  assert.equal(lastDj(el).text, "Announcement aired.");
 });
 
 // ======================================================================
@@ -548,7 +640,7 @@ test("a wait is said once per new reason, and nothing is said as played until it
 // ======================================================================
 const NOT_REPEATED = { ...QUEUED, id: "fedcba9876543210", phase: "not_repeated", state: "expired",
                        expire_reason: "not_repeated:already_announced", reason: "already_announced" };
-const NOT_REPEATED_SAID = "Not repeated: those words were just announced on All Rooms group, so they weren't played again.";
+const NOT_REPEATED_SAID = "Not repeated: those words just aired.";
 
 test("D7-1: words that just aired are said as not repeated at once -- never announced, never followed", async () => {
   const el = rlPanel({ submit: NOT_REPEATED, statuses: [{ ...QUEUED, phase: "aired", aired_at: "t" }] });
@@ -556,7 +648,7 @@ test("D7-1: words that just aired are said as not repeated at once -- never anno
   assert.equal(lastDj(el).text, NOT_REPEATED_SAID);
   for (let i = 0; i < 3; i++) await run(2100);
   assert.equal(sent(el, "parlorwave_radio/announce_request_status").length, 0, "an ended one is not followed");
-  assert.ok(!djLines(el).some((m) => /Announced|Queued/.test(m.text)), djLines(el).map((m) => m.text).join(" | "));
+  assert.ok(!djLines(el).some((m) => /^Announcement aired|Got it/.test(m.text)), djLines(el).map((m) => m.text).join(" | "));
 });
 
 test("D7-1: a queued line that ends not repeated is said so, never as announced", async () => {
@@ -564,7 +656,7 @@ test("D7-1: a queued line that ends not repeated is said so, never as announced"
   await say(el, "tell everyone dinner's ready");
   for (let i = 0; i < 3; i++) await run(2100);
   assert.equal(lastDj(el).text, NOT_REPEATED_SAID);
-  assert.ok(!djLines(el).some((m) => /Announced on/.test(m.text)));
+  assert.ok(!djLines(el).some((m) => /^Announcement aired/.test(m.text)));
 });
 
 test("D7-1: the calendar card says a NOW event was not repeated, not that it aired", () => {
@@ -573,6 +665,126 @@ test("D7-1: the calendar card says a NOW event was not repeated, not that it air
                "Not repeated — the same words had just aired");
   assert.equal(el._announceStatus({ state: "spent" }), "Aired");
   assert.equal(el._announceStatus({ state: "expired", expire_reason: "now_late" }), "Expired unaired");
+});
+
+// ======================================================================
+// 5. ALPHA 7: THE REPLY IS A DJ'S, AND STILL TRUE (plan / carrier)
+// ======================================================================
+const GOING = "Going on air now!";
+const AFTER_BREAK = "You're up as soon as this break finishes.";
+const NEXT_BREAK = "I'll work that into my next break.";
+const BETWEEN = "I'll play that between songs.";
+const AFTER_NEWS = "That'll go out right after the news.";
+const GOT_IT = "Got it \u2014 that'll go out at the next break.";
+const NOW_PROMISE = /\b(now|immediately|right away|this instant)\b/i;
+
+test("A7: each plan is said in its own words, on the submit reply", async () => {
+  const rows = [
+    ["ANNOUNCE NOW dinner's ready", { plan: "on_air_now", delivery: "now" }, GOING],
+    ["ANNOUNCE NOW dinner's ready", { plan: "after_speech", delivery: "now", waiting_reason: "break_ahead" }, AFTER_BREAK],
+    ["ANNOUNCE NOW dinner's ready", { plan: "after_speech", delivery: "now", waiting_reason: "news_ahead" }, "You're up right after the news."],
+    ["ANNOUNCE NOW dinner's ready", { plan: "after_speech", delivery: "now", waiting_reason: "announcement_ahead" }, "You're up right after the announcement on air."],
+    ["tell everyone dinner's ready", { plan: "dj_break", delivery: "next" }, NEXT_BREAK],
+    ["tell everyone dinner's ready", { plan: "song_boundary", delivery: "next" }, BETWEEN],
+    ["tell everyone dinner's ready", { plan: "after_news", delivery: "next" }, AFTER_NEWS],
+  ];
+  for (const [text, extra, said] of rows) {
+    const el = rlPanel({ submit: { ...QUEUED, ...extra }, statuses: [{ ...QUEUED, ...extra }] });
+    await say(el, text);
+    assert.equal(lastDj(el).text, said, JSON.stringify(extra));
+    if (extra.delivery === "next" || extra.plan === "after_speech") {
+      assert.ok(!NOW_PROMISE.test(lastDj(el).text), `no now-style promise: ${lastDj(el).text}`);
+    }
+    await run(2100);
+    assert.equal(djLines(el).length, 1, "an unchanged plan is never repeated");
+  }
+});
+
+test("A7: with no plan the reply is true of every way it may go out", async () => {
+  const rows = [
+    ["ANNOUNCE NOW x", { delivery: "now" }, GOING],
+    ["ANNOUNCE NOW x", { delivery: "now", waiting_reason: "break_ahead" }, AFTER_BREAK],
+    ["ANNOUNCE NOW x", { delivery: "now", waiting_reason: "news_ahead" }, "You're up right after the news."],
+    ["tell everyone x", { delivery: "next" }, GOT_IT],
+    ["tell everyone x", { delivery: "next", waiting_reason: "break_ahead" }, GOT_IT],
+    ["tell everyone x", { delivery: "next", waiting_reason: "news_ahead" }, "You're up right after the news."],
+    ["tell everyone x", {}, GOT_IT],
+  ];
+  for (const [text, extra, said] of rows) {
+    const el = rlPanel({ submit: { ...QUEUED, ...extra }, statuses: [{ ...QUEUED, ...extra }] });
+    await say(el, text);
+    assert.equal(lastDj(el).text, said, JSON.stringify(extra));
+  }
+});
+
+test("A7: a blocked or ordinary line never promises 'now'", async () => {
+  const blocked = Object.keys(JSON.parse(JSON.stringify({
+    news_ahead: 1, break_ahead: 1, announcement_ahead: 1, queue_incompatible: 1,
+    dynamic_queue_unverified: 1, news_check_failed: 1, rows_unreadable: 1 })));
+  for (const delivery of ["now", "next"]) {
+    for (const why of blocked) {
+      const rec = { ...QUEUED, delivery, waiting_reason: why };
+      const el = rlPanel({ submit: rec, statuses: [rec] });
+      await say(el, delivery === "now" ? "ANNOUNCE NOW x" : "tell everyone x");
+      assert.ok(!NOW_PROMISE.test(lastDj(el).text), `${delivery}/${why}: ${lastDj(el).text}`);
+    }
+  }
+  for (const plan of ["after_speech", "dj_break", "song_boundary", "after_news"]) {
+    const rec = { ...QUEUED, plan };
+    const el = rlPanel({ submit: rec, statuses: [rec] });
+    await say(el, "tell everyone x");
+    assert.ok(!NOW_PROMISE.test(lastDj(el).text), `${plan}: ${lastDj(el).text}`);
+  }
+});
+
+test("A7: a plan that changes mid-watch is said once, then not again", async () => {
+  const el = rlPanel({
+    submit: { ...QUEUED, plan: "dj_break", delivery: "next" },
+    statuses: [{ ...QUEUED, plan: "dj_break", delivery: "next" },
+               { ...QUEUED, plan: "song_boundary", delivery: "next" },
+               { ...QUEUED, plan: "song_boundary", delivery: "next" },
+               { ...QUEUED, phase: "sending", plan: "song_boundary", delivery: "next" },
+               { ...QUEUED, phase: "aired" }] });
+  await say(el, "tell everyone dinner's ready");
+  for (let i = 0; i < 5; i++) await run(2100);
+  assert.deepEqual(djLines(el).map((m) => m.text), [NEXT_BREAK, BETWEEN, "Announcement aired."]);
+
+  const now = rlPanel({
+    submit: { ...QUEUED, plan: "on_air_now", delivery: "now" },
+    statuses: [{ ...QUEUED, plan: "after_speech", delivery: "now", waiting_reason: "break_ahead" },
+               { ...QUEUED, plan: "after_speech", delivery: "now", waiting_reason: "break_ahead" },
+               { ...QUEUED, phase: "sending", plan: "on_air_now", delivery: "now" },
+               { ...QUEUED, phase: "aired", carrier: undefined }] });
+  await say(now, "ANNOUNCE NOW dinner's ready");
+  for (let i = 0; i < 4; i++) await run(2100);
+  assert.deepEqual(djLines(now).map((m) => m.text), [GOING, AFTER_BREAK, GOING, "Announcement aired."]);
+});
+
+test("A7: the aired line, with and without a carrier", async () => {
+  for (const [extra, said] of [
+    [{}, "Announcement aired."],
+    [{ carrier: "dj_break" }, "Announcement aired \u2014 the DJ read it out in a break."],
+    [{ carrier: "something_new" }, "Announcement aired."],
+  ]) {
+    const el = rlPanel({ statuses: [{ ...QUEUED, phase: "aired", aired_at: "t", ...extra }] });
+    await say(el, "tell everyone dinner's ready");
+    await run(2100);
+    assert.equal(lastDj(el).text, said, JSON.stringify(extra));
+    const resent = rlPanel({ submit: { ...QUEUED, phase: "aired", replayed: true, ...extra } });
+    await say(resent, "tell everyone dinner's ready");
+    assert.equal(lastDj(resent).text, said, "a resend of one that aired");
+  }
+});
+
+test("A7: the speaker is named only where it clarifies a failure, never on ordinary replies", async () => {
+  const ok = rlPanel({ submit: { ...QUEUED, plan: "dj_break" }, statuses: [{ ...QUEUED, phase: "aired" }] });
+  await say(ok, "tell everyone dinner's ready");
+  await run(2100);
+  assert.ok(!djLines(ok).some((m) => /All Rooms group/.test(m.text)), djLines(ok).map((m) => m.text).join(" | "));
+  const gone = rlPanel({ statuses: [{ ...QUEUED, phase: "expired", expire_reason: "session_changed" }] });
+  await say(gone, "tell everyone dinner's ready");
+  await run(2100);
+  assert.match(lastDj(gone).text, /All Rooms group/);
 });
 
 for (const [name, fn] of tests) {

@@ -48,7 +48,8 @@ CADENCE_MAX = 240
 # names attached, so a new profile or voice needs no integration change.
 BREAK_CONTENT = {"weather": "Weather in breaks",
                  "calendar": "Calendar in breaks",
-                 "news": "News in breaks"}
+                 "news": "News in breaks",
+                 "seasonal": "Seasons and holidays in breaks"}
 STUDIO_CATALOG_TTL_S = 300
 # A shelf whose optional cloning engine is unreachable is retried on
 # THIS interval rather than on every coordinator cycle -- often enough that
@@ -72,10 +73,23 @@ PANEL_STATIC_BASE = "/parlorwave_radio_panel"
 # sun / calendar facts to the backend; nothing outside it is needed.
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_CALENDAR_ENTITIES = "calendar_entities"
+# The ONE selected calendar ParlorWave may write announcements to (Owner
+# 2026-12-07): "" = automatic (a selected calendar called "ParlorWave
+# Announcements", calendar.parlorwave_announcements), "none" = every
+# calendar read only, or the entity id the owner chose. Kept in the entry's
+# options beside the selection; the options form never drops it.
+CONF_ANNOUNCEMENT_CALENDAR = "announcement_calendar"
+ANNOUNCEMENT_CALENDAR_AUTO = ""
+ANNOUNCEMENT_CALENDAR_NONE = "none"
 # DJ-enabled outputs (options form field only -- the backend's
 # settings.dj.outputs.enabled is the single store of record; the entry's
 # options never carry a copy).
 CONF_DJ_OUTPUTS = "dj_outputs"
+# Voice Control through Assist (options; Owner 2026-12-21: opt-in, OFF
+# unless the owner turns it on in Settings). While on, ParlorWave's sentence
+# trigger, its Assist LLM tool and the assist_request service are
+# registered; turned off, all three are released at once.
+CONF_VOICE_CONTROL = "voice_control"
 # The health surface (GET /health/problems) rides a modest TTL: it performs
 # live probes, so it is not polled on the entity cadence.
 HEALTH_TTL_S = 60
@@ -88,9 +102,15 @@ DATA_VIEW_REGISTERED = "parlorwave_radio_view_registered"
 # This integration's own version, read once from manifest.json and shown
 # only under Settings' advanced disclosure (support detail).
 DATA_VERSION = "parlorwave_radio_version"
-#: Repairs issue: the add-on runs a different public release than this
-#: integration (they are released together and must match).
+#: Repairs issues: the add-on and this integration do not speak an
+#: overlapping contract (compat.py), so one of them must be updated.
+ISSUE_ADDON_TOO_OLD = "addon_too_old"
+ISSUE_INTEGRATION_TOO_OLD = "integration_too_old"
+#: Alpha 5 and Alpha 6 raised this when the two releases differed at all.
+#: Nothing raises it any more; it is withdrawn wherever it may linger.
 ISSUE_ADDON_VERSION = "addon_version_mismatch"
+ISSUES_COMPAT = (ISSUE_ADDON_TOO_OLD, ISSUE_INTEGRATION_TOO_OLD,
+                 ISSUE_ADDON_VERSION)
 
 # The voice-sample upload path. An AUTHENTICATED Home Assistant view (see
 # http.py): the panel posts the recording's bytes to Home Assistant, and
@@ -102,6 +122,10 @@ VOICE_SAMPLE_URL = "/api/parlorwave_radio/voice_sample"
 # never learns the backend's address and never holds its API key; the
 # view attaches that on this side, exactly as the upload path does.
 BULLETIN_AUDIO_URL = "/api/parlorwave_radio/bulletin_audio"
+# Listen Again for a DJ break: the same pipe, addressed by the break's public
+# ref (never its token, which is the credential Music Assistant's own audio
+# route accepts and which no screen holds).
+BREAK_AUDIO_URL = "/api/parlorwave_radio/break_audio"
 # Diagnostics Export: the station's retained DJ diagnostics as a ZIP, for
 # administrators, through Home Assistant like Listen Again. A closed set of
 # windows; the redacted support bundle is not offered yet.
@@ -138,6 +162,8 @@ CALENDAR_HORIZON_HOURS = 36
 
 SERVICE_REQUEST = "request"
 SERVICE_MIX = "mix"
+#: Universal Voice Control V1: words as a voice device heard them (voice.handle)
+SERVICE_ASSIST_REQUEST = "assist_request"
 SERVICE_START_RADIO = "start_radio_from_current"
 SERVICE_THUMBS_UP = "thumbs_up"
 SERVICE_THUMBS_DOWN = "thumbs_down"
@@ -148,6 +174,11 @@ SERVICE_VOICE_TUNING = "voice_tuning"
 SERVICE_VOICE_UPLOAD = "voice_upload"
 SERVICE_ANNOUNCE_NOW = "announce_now"
 SERVICE_ANNOUNCE_NOW_CANCEL = "announce_now_cancel"
+#: Programming Calendar E6 (OD-A6-01): the administrator's three doors,
+#: registered only while the backend says the calendar is on
+SERVICE_PROGRAMMING_SAVE_POLICY = "programming_save_policy"
+SERVICE_PROGRAMMING_CANCEL = "programming_cancel"
+SERVICE_PROGRAMMING_SUSPEND = "programming_suspend"
 # Every service this integration registers (domain-global: registered by
 # the first entry, removed when the last entry unloads). Unload must remove
 # exactly this set -- pinned by the lifecycle tests.
@@ -155,3 +186,10 @@ SERVICES = (SERVICE_REQUEST, SERVICE_MIX, SERVICE_START_RADIO, SERVICE_THUMBS_UP
             SERVICE_THUMBS_DOWN, SERVICE_VOICE_RENAME, SERVICE_VOICE_DELETE,
             SERVICE_VOICE_NOTE, SERVICE_VOICE_TUNING, SERVICE_VOICE_UPLOAD,
             SERVICE_ANNOUNCE_NOW, SERVICE_ANNOUNCE_NOW_CANCEL)
+#: not in SERVICES: registered only while Voice Control is on
+#: (__init__._apply_voice_option), released when it is turned off
+VOICE_SERVICES = (SERVICE_ASSIST_REQUEST,)
+#: not in SERVICES: these exist only on a backend whose calendar is on
+#: (__init__._register_programming_services), and unload removes them too
+PROGRAMMING_SERVICES = (SERVICE_PROGRAMMING_SAVE_POLICY, SERVICE_PROGRAMMING_CANCEL,
+                        SERVICE_PROGRAMMING_SUSPEND)

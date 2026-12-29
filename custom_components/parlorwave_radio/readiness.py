@@ -81,6 +81,10 @@ BLOCKER, WARNING = "blocker", "warning"
 SPEECH_BAD = {"unavailable", "missing", "unreachable", "auth_rejected",
               "unconfigured"}
 
+#: the backend's warning for a speaker above Music Assistant's announce-
+#: volume cap (announce_now.volume_cap_problem)
+ANNOUNCE_VOLUME_ABOVE_CAP = "announce_volume_above_cap"
+
 
 # --- the one place the service's words become a person's ----------------------
 #
@@ -279,7 +283,33 @@ _COPY: dict[str, tuple[str, str, str | None, str]] = {
         "ParlorWave Radio cannot read its Station settings, so "
         "announcements are held off until those settings are saved again.",
         WHERE_STATION, ATTENTION),
+    # Announce Now on a speaker set above Music Assistant's announce-volume
+    # cap (Owner D2, 2026-12-06). The cap is Music Assistant's setting, so
+    # there is no ParlorWave screen to send anyone to. With the number the
+    # backend read, _announce_cap_detail says it.
+    ANNOUNCE_VOLUME_ABOVE_CAP: (
+        "Announcements may play quieter than your music",
+        "Music Assistant plays an announcement no louder than the speaker's "
+        "Maximum announcement volume, and this speaker is set above it. To "
+        "change that, raise Maximum announcement volume in the speaker's "
+        "settings in Music Assistant, or turn the speaker down. ParlorWave "
+        "Radio never changes Music Assistant's settings itself.",
+        None, ATTENTION),
 }
+
+
+def _announce_cap_detail(problem: dict[str, Any], detail: str) -> str:
+    """The announce-volume copy with the cap the backend read, when it sent
+    a whole number from 0 to 100; else the copy without one."""
+    cap = problem.get("announce_volume_max")
+    if not isinstance(cap, int) or isinstance(cap, bool) or not 0 <= cap <= 100:
+        return detail
+    return ("Announcements may play quieter than your music: Music Assistant "
+            f"caps announcement volume at {cap}% on this speaker, and the "
+            "speaker is set higher. To change that, raise Maximum "
+            "announcement volume in the speaker's settings in Music "
+            "Assistant, or turn the speaker down. ParlorWave Radio never "
+            "changes Music Assistant's settings itself.")
 
 
 # --- scrubbing ----------------------------------------------------------------
@@ -342,6 +372,8 @@ def _issue(problem: dict[str, Any]) -> dict[str, Any]:
     known = _COPY.get(code)
     if known:
         title, detail, where, kind = known
+        if code == ANNOUNCE_VOLUME_ABOVE_CAP:
+            detail = _announce_cap_detail(problem, detail)
     else:
         # UNRECOGNISED. It stays visible -- a fault a customer cannot see at
         # all is worse than one described plainly -- but it is no longer

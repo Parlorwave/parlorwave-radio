@@ -819,6 +819,72 @@ test("C: a panel left from anywhere but the Booth comes back as it always did", 
   assert.equal(next._create, null);
 });
 
+// --- one local player at a time ----------------------------------------
+// A voice preview, a saved recording (Voice Collection), a bulletin heard
+// again, a take and an audition each make a local Audio. Starting any one
+// of them stops whatever is already playing: two voices never play over
+// each other, and a finished or replaced sound releases its object URL.
+function playersSeen() {
+  const made = [];
+  globalThis.Audio = class {
+    constructor(url) { this.url = url; this.paused = true; this.plays = 0; made.push(this); }
+    addEventListener(ev, fn) { if (ev === "ended") this.onended = fn; }
+    play() { this.paused = false; this.plays += 1; return Promise.resolve(); }
+    pause() { this.paused = true; }
+  };
+  const revoked = [];
+  globalThis.URL.revokeObjectURL = (u) => revoked.push(u);
+  return { made, revoked };
+}
+
+test("starting a saved recording stops the voice preview that was playing", async () => {
+  const b = browser();
+  const el = booth(b);
+  const seen = playersSeen();
+  el._vc = { busy: null, error: null };
+  el._hass.callWS = (msg) => { el.ws.push(msg);
+    return Promise.resolve({ content_type: "audio/wav", audio_b64: btoa("RIFF....") }); };
+  await el._previewVoice("custom_1");
+  assert.equal(seen.made.length, 1);
+  assert.equal(seen.made[0].paused, false, "the preview is playing");
+  await el._vcPlay("entry-1");
+  assert.equal(seen.made.length, 2);
+  assert.equal(seen.made[0].paused, true, "the preview stopped when the recording started");
+  assert.equal(seen.made[1].paused, false, "the recording is playing");
+  assert.equal(el._previewAudio, seen.made[1]);
+  assert.deepEqual(seen.revoked, [seen.made[0].url], "the replaced preview's URL is released");
+  // the sound ends: the player is forgotten and its URL released
+  seen.made[1].onended();
+  assert.equal(el._previewAudio, null);
+  assert.deepEqual(seen.revoked, [seen.made[0].url, seen.made[1].url]);
+});
+
+test("an audition and a preview stop each other; a take stops both", async () => {
+  const b = browser();
+  const el = booth(b);
+  const seen = playersSeen();
+  el._create = { audition: { state: "ready", url: "blob:audition" }, take: { blob: new Blob([]), url: "blob:take" } };
+  el._playAudition();
+  assert.equal(seen.made.length, 1);
+  assert.equal(el._auditionAudio, seen.made[0]);
+  await el._previewVoice("custom_1");
+  assert.equal(seen.made[0].paused, true, "the audition stopped for the preview");
+  assert.equal(el._auditionAudio, null);
+  assert.equal(seen.made[1].paused, false);
+  el._playAudition();
+  assert.equal(seen.made[1].paused, true, "the preview stopped for the audition");
+  assert.equal(el._previewAudio, null);
+  el._playTake();
+  assert.equal(seen.made[2].paused, true, "the audition stopped for the take");
+  assert.equal(el._auditionAudio, null);
+  assert.equal(el._takeAudio, seen.made[3]);
+  assert.equal(seen.made[3].paused, false);
+  // the take is a toggle: pressing again stops it and starts nothing
+  el._playTake();
+  assert.equal(seen.made[3].paused, true);
+  assert.equal(seen.made.length, 4);
+});
+
 // ----------------------------------------------------------------------
 for (const [name, fn] of tests) {
   try { await fn(); passed += 1; }

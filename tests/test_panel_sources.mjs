@@ -327,7 +327,8 @@ const tick = (box, on) => { box.checked = on; fire(box, "change"); };
 const pickRadio = (radio) => { radio.checked = true; fire(radio, "change"); };
 // the rows, by the spot each one is (the fake root knows no descendant selectors)
 const labelsOf = (el) => qa(el, ".src-row").map((r) => ({ "sources-speakers": "Speakers ParlorWave may DJ on",
-  "sources-weather": "Weather", "sources-calendars": "Calendars" })[r.dataset.focus]);
+  "sources-weather": "Weather", "sources-calendars": "Calendars",
+  "sources-announce-calendar": "Announcements calendar" })[r.dataset.focus]);
 const tagsIn = (el, sel) => { const c = q(el, sel); return c ? qa(el, ".spk-tag").filter((t) => t._at > c._at && t._at < c._at + c.outerHTML.length).map((t) => t.textContent) : []; };
 const rowOf = (el, which) => `[data-focus="sources-${which}"]`;
 const notice = (el) => (q(el, ".notice") || {}).textContent || "";
@@ -391,6 +392,36 @@ test("a Home Assistant with no weather and no calendar: how to add one, and noth
   assert.match(outer(el, rowOf(el, "calendars")), /Add a calendar integration/);
   assert.equal(byId(el, "wx-save"), null); assert.equal(byId(el, "cal-save"), null);
   assert.equal(qa(el, "[data-weather]").length + qa(el, "[data-cal]").length, 0);
+});
+
+// ===========================================================================
+// 2b. the announcements calendar (Owner 12-07): one select, saved when changed
+// ===========================================================================
+test("the announcements calendar: automatic says why nothing is written; a choice is saved at once", async () => {
+  const withAnn = (a) => Object.assign(clone(SOURCES), { announcement_calendar: a,
+    calendars: Object.assign(clone(SOURCES.calendars), { entities: SOURCES.calendars.entities.map(
+      (r) => Object.assign({}, r, { can_write: r.entity_id === "calendar.book_club" })) }) });
+  const el = mount("ready", { seed: { _sources: { at: NOW, data: withAnn({ mode: "auto", chosen: null, active: null, problem: null }) } },
+    answers: Object.assign({ "parlorwave_radio/context_sources_set": (m) => withAnn(
+      { mode: "chosen", chosen: m.announcement_calendar, active: m.announcement_calendar, problem: null }) }, READY) });
+  assert.deepEqual(labelsOf(el), ["Speakers ParlorWave may DJ on", "Weather", "Calendars", "Announcements calendar"]);
+  assert.match(outer(el, rowOf(el, "announce-calendar")), /No selected calendar is named “ParlorWave Announcements”/);
+  const sel = byId(el, "ann-cal");
+  assert.deepEqual(sel.options.map((o) => o.value), ["", "calendar.book_club", "none"], "only the saved selection, plus automatic and none");
+  sel.value = "calendar.book_club";
+  fire(sel, "change");
+  await settle(); await settle();
+  const sent = ws(el, "context_sources_set");
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].msg, { type: "parlorwave_radio/context_sources_set", weather: null, calendars: null,
+                                  announcement_calendar: "calendar.book_club" });
+  assert.match(notice(el), /Saved\. New announcements go on Book Club\./);
+  assert.match(outer(el, rowOf(el, "announce-calendar")), /New announcements go on Book Club\. Every other calendar is only read\./);
+});
+
+test("an older integration that does not report it: no row", () => {
+  const el = mount("ready");
+  assert.equal(byId(el, "ann-cal"), null);
 });
 
 // ===========================================================================
@@ -647,6 +678,8 @@ test("someone who is not an administrator sees the choice and who can change it,
 // Drawing "Reading…" over data already held rewrote the whole tree twice per
 // refresh, shrank the page for a frame and moved a scrolled screen.
 const TESTED = {
+  // the once-per-visit library-additions read, already answered
+  _knowledge: { ok: true, library_additions: false },
   _calTest: { result: { state: "ok", entities: [{ name: "Book Club" }], backend: { enabled_in_settings: true,
     events: [{ start: "2026-10-09T20:00:00Z", summary: "Dentist", reason: "eligible_headsup" }],
     would_say: "Heads up, the dentist is at three." } } },
@@ -690,6 +723,42 @@ test("the very first read still says it is reading, and a failed read still says
   const failed = mount("ready", { seed: { _speakers: { at: NOW, data: null }, _sources: { at: NOW, data: null } } });
   assert.match(page(failed), /Music Assistant could not be read just now/);
   assert.match(outer(failed, rowOf(failed, "calendars")), /could not be read just now/);
+});
+
+// --- Music services (Pandora through Music Assistant), read only ---------------
+const PANDORA_ROW = { instance_id: "pandora--x1", domain: "pandora", name: "Pandora",
+  display: "Pandora", available: true,
+  disclosure: "Pandora reaches ParlorWave through Music Assistant's Pandora provider, which is unofficial: it is not made or supported by Pandora. A paid Pandora subscription is recommended.",
+  plan_change_help: "After changing your Pandora plan, reload the Pandora provider in Music Assistant.",
+  on_demand: false, quality: { high_allowed: false, in_use: "low" }, finite_next_kept: false };
+
+test("no music service connected draws no Music services row and reads once", async () => {
+  const el = mount("ready", { answers: { "parlorwave_radio/music_services": { ok: true, services: [] } } });
+  rerender(el); await settle();
+  assert.equal(ws(el, "music_services").length, 1);
+  assert.ok(!qa(el, ".src-row").some((r) => /^sources-music-/.test(r.dataset.focus || "")));
+  rerender(el); await settle();
+  assert.equal(ws(el, "music_services").length, 1, "read again without a new visit");
+});
+
+test("Pandora connected: the disclosure, the account's on-request answer and quality, nothing editable", async () => {
+  const el = mount("ready", { answers: { "parlorwave_radio/music_services": { ok: true, services: [PANDORA_ROW] } } });
+  rerender(el); await settle();
+  const row = q(el, rowOf(el, "music-pandora"));
+  assert.ok(row, "no Pandora row");
+  const html = row.outerHTML;
+  assert.match(html, /unofficial/);
+  assert.match(html, /paid Pandora subscription is recommended/);
+  assert.match(html, /not on this account/);
+  assert.match(html, /Stream quality: low \(High is not offered on this account\)/);
+  assert.doesNotMatch(html, /<input|<button|<select/);
+  assert.doesNotMatch(html.toLowerCase(), /skip limit|ad-free|free tier|without ads/);
+});
+
+test("an older backend without the call leaves Settings as it was", async () => {
+  const el = mount("ready", { answers: { "parlorwave_radio/music_services": new Error("unknown_command") } });
+  rerender(el); await settle();
+  assert.ok(!qa(el, ".src-row").some((r) => /^sources-music-/.test(r.dataset.focus || "")));
 });
 
 test("no fetch completion threw anywhere in this suite", async () => {

@@ -60,7 +60,9 @@ class Weather(unittest.TestCase):
 
     def test_healthy_weather_with_temperature_and_condition(self):
         w = CF.weather_section(NOW, WEATHER)
-        self.assertEqual(w, {"condition": "partlycloudy", "observed_at": NOW.isoformat(), "temperature": 67.4})
+        # Weather Intelligence V1 adds the entity's own temperature_unit
+        self.assertEqual(w, {"condition": "partlycloudy", "observed_at": NOW.isoformat(), "temperature": 67.4,
+                             "temperature_unit": "F"})
 
     def test_unavailable_weather_is_absent(self):
         for state in ("unavailable", "unknown", "", None):
@@ -87,8 +89,15 @@ class Weather(unittest.TestCase):
 
     def test_only_contract_fields_are_sent(self):
         w = CF.weather_section(NOW, WEATHER, DAILY, HOURLY)
-        self.assertEqual(set(w), {"condition", "observed_at", "temperature", "forecast_high", "forecast_low", "hourly"})
+        # Weather Intelligence V1: the unit and the daily rows join the six
+        # Alpha 5 fields (forecast_fetched_at only when a fetch time is given)
+        self.assertEqual(set(w), {"condition", "observed_at", "temperature", "forecast_high", "forecast_low", "hourly",
+                                  "temperature_unit", "daily"})
         self.assertEqual(set(w["hourly"][0]), {"time", "temperature", "condition"})
+        self.assertEqual(set(w["daily"][0]), {"time", "temperature", "templow", "condition"})
+        legacy = CF.weather_section(NOW, WEATHER, DAILY, HOURLY, legacy_weather=True)
+        self.assertEqual(set(legacy), {"condition", "observed_at", "temperature", "forecast_high", "forecast_low",
+                                       "hourly"})
 
 
 class Calendar(unittest.TestCase):

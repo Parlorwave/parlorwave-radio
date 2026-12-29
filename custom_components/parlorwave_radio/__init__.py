@@ -27,23 +27,28 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
-from homeassistant.exceptions import ConfigEntryError, HomeAssistantError
+from homeassistant.exceptions import (ConfigEntryError, HomeAssistantError,
+                                      ServiceValidationError)
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers.service import async_register_admin_service
 
 from .api import (RadioServiceClient, RadioServiceError, RefusedError,
                   VoiceEngineError)
-from .const import (CONF_API_KEY, CONF_CALENDAR_ENTITIES, CONF_HOST, CONF_PORT,
-                    CONF_WEATHER_ENTITY, DATA_STATIC_REGISTERED,
-                    DATA_VERSION, DATA_VIEW_REGISTERED, ISSUE_ADDON_VERSION,
+from .const import (CONF_ANNOUNCEMENT_CALENDAR, CONF_API_KEY, CONF_CALENDAR_ENTITIES, CONF_HOST, CONF_PORT,
+                    CONF_VOICE_CONTROL, CONF_WEATHER_ENTITY, DATA_STATIC_REGISTERED,
+                    DATA_VERSION, DATA_VIEW_REGISTERED, ISSUES_COMPAT,
                     DATA_WS_REGISTERED, DOMAIN, PANEL_STATIC_BASE, PANEL_TITLE,
-                    PANEL_URL_PATH, SERVICE_ANNOUNCE_NOW,
-                    SERVICE_ANNOUNCE_NOW_CANCEL, SERVICE_MIX, SERVICE_REQUEST, SERVICE_START_RADIO,
+                    PANEL_URL_PATH, PROGRAMMING_SERVICES, SERVICE_ANNOUNCE_NOW,
+                    SERVICE_ANNOUNCE_NOW_CANCEL, SERVICE_ASSIST_REQUEST, SERVICE_MIX,
+                    SERVICE_PROGRAMMING_CANCEL,
+                    SERVICE_PROGRAMMING_SAVE_POLICY, SERVICE_PROGRAMMING_SUSPEND,
+                    SERVICE_REQUEST, SERVICE_START_RADIO,
                     SERVICE_THUMBS_DOWN, SERVICE_THUMBS_UP, SERVICE_VOICE_DELETE,
                     SERVICE_VOICE_NOTE, SERVICE_VOICE_RENAME, SERVICE_VOICE_TUNING,
                     SERVICE_VOICE_UPLOAD, SERVICES, VOICE_CONSENT_VERSION,
-                    VOICE_PREVIEW_MAX_CHARS, VOICE_SCOPES)
+                    VOICE_PREVIEW_MAX_CHARS, VOICE_SCOPES, VOICE_SERVICES)
+from . import compat
 from .coordinator import ParlorwaveRadioCoordinator, is_service_failure, output_names
 from .entity import ma_entity_for
 from .panel_assets import PANEL_FILE, panel_asset_version
@@ -69,6 +74,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await _remember_version(hass)
     _register_services(hass)
+    await _restore_dj_quiet(hass)
+    _apply_voice_option(hass)
+    await _register_programming_services(hass, client)
     _register_websocket(hass)
     _register_views(hass)
     await _register_panel(hass)
@@ -79,6 +87,104 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.context_publisher.async_start()
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
+
+
+def voice_control_wanted(hass: HomeAssistant) -> bool:
+    """Is Voice Control turned on? Opt-in (Owner 2026-12-21): only a loaded
+    entry whose options say `voice_control: true` turns it on; a clean
+    install and an upgrade from a release without the option are off."""
+    for entry_id in list(hass.data.get(DOMAIN) or {}):
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None and entry.options.get(CONF_VOICE_CONTROL) is True:
+            return True
+    return False
+
+
+def _apply_voice_option(hass: HomeAssistant) -> None:
+    """Universal Voice Control V1, registered while it is turned on and
+    released the moment it is not. Three things answer for it, and all
+    three come and go together:
+
+      * ONE Assist sentence trigger (voice.TRIGGER_SENTENCES);
+      * the Assist LLM tool (llm.async_get_tools asks voice.enabled);
+      * the `assist_request` service.
+
+    Releasing also withdraws any answer trigger a pending question
+    registered. A DJ quiet time a voice command set is NOT a command and
+    keeps running (_restore_dj_quiet), so turning Voice Control off never
+    leaves the DJ silent for good. Idempotent: called at setup, from the
+    options listener and from the Settings write."""
+    from . import voice
+    data = hass.data.setdefault(f"{DOMAIN}_voice", {})
+    if voice_control_wanted(hass):
+        data["enabled"] = True
+        if not data.get("unsub_trigger"):
+            data["unsub_trigger"] = voice.register_trigger(hass) or (lambda: None)
+        _register_voice_services(hass)
+        return
+    _release_voice_commands(hass)
+
+
+def _release_voice_commands(hass: HomeAssistant) -> None:
+    data = hass.data.setdefault(f"{DOMAIN}_voice", {})
+    data["enabled"] = False
+    unsub = data.pop("unsub_trigger", None)
+    if unsub:
+        unsub()
+    st = data.get("state")
+    if st is not None:
+        st.forget_all()           # its answer trigger with it
+    for service in VOICE_SERVICES:
+        if hass.services.has_service(DOMAIN, service):
+            hass.services.async_remove(DOMAIN, service)
+
+
+async def _restore_dj_quiet(hass: HomeAssistant) -> None:
+    """A "DJ off for a while" that outlived a restart is turned back on on
+    time, whether or not Voice Control is on now. Once per process."""
+    data = hass.data.setdefault(f"{DOMAIN}_voice", {})
+    if data.get("quiet_restored"):
+        return
+    data["quiet_restored"] = True
+    from . import voice
+
+    async def _dj_on() -> None:
+        await _coordinator(hass).client.set_dj_speech_enabled(True)
+    try:
+        await voice.state_of(hass).async_load(_dj_on)
+    except Exception as exc:  # noqa: BLE001 - the quiet time is a convenience
+        _LOGGER.warning("ParlorWave voice: the DJ quiet time was not restored: %s", exc)
+
+
+def _register_voice_services(hass: HomeAssistant) -> None:
+    if hass.services.has_service(DOMAIN, SERVICE_ASSIST_REQUEST):
+        return
+
+    async def assist_request(call: ServiceCall) -> dict[str, Any]:
+        """Universal Voice Control V1: the words a voice device heard, as the
+        sentence trigger answers them (voice.handle). A listener, always."""
+        from .voice import handle
+        res = await handle(hass, _coordinator(hass), call.data["text"],
+                           device_id=call.data.get("device_id"), context=call.context)
+        return {"reply": str(res.get("reply") or ""), "handled": bool(res.get("handled")),
+                "ok": bool(res.get("ok")), "action": res.get("action"),
+                "native": res.get("native"), "delegate": bool(res.get("delegate"))}
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_ASSIST_REQUEST, assist_request,
+        schema=vol.Schema({vol.Required("text"): vol.All(cv.string, vol.Length(min=1, max=300)),
+                           vol.Optional("device_id"): cv.string}),
+        supports_response=SupportsResponse.ONLY)
+
+
+def _unregister_voice(hass: HomeAssistant) -> None:
+    """The last entry is gone: every voice command, and the quiet timer."""
+    _release_voice_commands(hass)
+    data = hass.data.get(f"{DOMAIN}_voice") or {}
+    data.pop("quiet_restored", None)
+    st = data.get("state")
+    if st is not None:
+        st.cancel_quiet()
 
 
 def _async_cleanup_orphaned_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -160,8 +266,8 @@ def _async_cleanup_orphaned_entities(hass: HomeAssistant, entry: ConfigEntry) ->
 async def _check_installation(hass: HomeAssistant, entry: ConfigEntry,
                               client: RadioServiceClient) -> None:
     """Is the backend answering at this entry's address the installation
-    this entry belongs to, and on the same release? One authenticated call,
-    after the first refresh proved it answers.
+    this entry belongs to, and one this integration can work with? One
+    authenticated call, after the first refresh proved it answers.
 
     A DIFFERENT installation is a stop, not a reconnection: the add-on was
     reinstalled (its data -- and so its identity -- is new) or another
@@ -169,7 +275,9 @@ async def _check_installation(hass: HomeAssistant, entry: ConfigEntry,
     else's station under this entry's devices. The newly installed add-on
     is discovered as its own entry; this one says what happened.
 
-    A different RELEASE never stops anything; it is a Repairs issue."""
+    An incompatible add-on never stops anything either; it is a Repairs
+    issue (compat.py). A different release on an overlapping contract is not
+    reported at all."""
     try:
         reported = await client.instance()
     except RadioServiceError:
@@ -181,38 +289,32 @@ async def _check_installation(hass: HomeAssistant, entry: ConfigEntry,
             f"{entry.data.get(CONF_HOST)}. If the add-on was reinstalled, delete "
             f"this entry and confirm the newly discovered ParlorWave Radio.")
     await _remember_version(hass)
-    _report_addon_version(hass, hass.data.get(DATA_VERSION) or "",
-                          reported.get("version"))
+    _report_compatibility(hass, hass.data.get(DATA_VERSION) or "",
+                          compat.judge(reported))
 
 
-def _is_development(version: str) -> bool:
-    return "-dev" in version or version.startswith("0.0.0")
-
-
-def version_mismatch(integration: str, addon: object) -> bool:
-    """Should a release mismatch be reported? Only between two public
-    releases: a backend from before version reporting (None) and any
-    development build cannot be judged."""
-    addon_v, own_v = str(addon or "").strip(), str(integration or "").strip()
-    if not addon_v or not own_v:
-        return False
-    if _is_development(addon_v) or _is_development(own_v):
-        return False
-    return addon_v != own_v
-
-
-def _report_addon_version(hass: HomeAssistant, integration: str,
-                          addon: object) -> None:
+def _report_compatibility(hass: HomeAssistant, integration: str,
+                          verdict: compat.Verdict) -> None:
+    """At most one compatibility issue, the one the verdict names. The
+    Alpha 5/6 issue (an exact release match, ISSUE_ADDON_VERSION) is always
+    withdrawn: an installation updated from those releases may still carry
+    it, and releases no longer have to match."""
     from homeassistant.helpers import issue_registry as ir
-    if version_mismatch(integration, addon):
-        ir.async_create_issue(
-            hass, DOMAIN, ISSUE_ADDON_VERSION, is_fixable=False,
-            severity=ir.IssueSeverity.WARNING,
-            translation_key=ISSUE_ADDON_VERSION,
-            translation_placeholders={"addon_version": str(addon).strip(),
-                                      "integration_version": integration})
-    else:
-        ir.async_delete_issue(hass, DOMAIN, ISSUE_ADDON_VERSION)
+    raise_key = (verdict.kind if verdict.kind in (compat.ADDON_TOO_OLD,
+                                                  compat.INTEGRATION_TOO_OLD)
+                 else None)
+    for key in ISSUES_COMPAT:
+        if key != raise_key:
+            ir.async_delete_issue(hass, DOMAIN, key)
+    if raise_key is None:
+        return
+    ir.async_create_issue(
+        hass, DOMAIN, raise_key, is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=raise_key,
+        translation_placeholders={
+            "addon_version": verdict.addon_version or "unknown",
+            "integration_version": integration or "unknown"})
 
 
 async def _remember_version(hass: HomeAssistant) -> None:
@@ -279,6 +381,7 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
         await hass.config_entries.async_reload(entry.entry_id)
         return
     await _apply_context_options(hass, entry, coordinator)
+    _apply_voice_option(hass)
 
 
 async def _apply_context_options(hass: HomeAssistant, entry: ConfigEntry,
@@ -292,8 +395,10 @@ async def _apply_context_options(hass: HomeAssistant, entry: ConfigEntry,
     old = getattr(coordinator, "context_publisher", None)
     weather = entry.options.get(CONF_WEATHER_ENTITY) or None
     calendars = list(entry.options.get(CONF_CALENDAR_ENTITIES) or [])
+    designated = str(entry.options.get(CONF_ANNOUNCEMENT_CALENDAR) or "")
     if (old is not None and not old.stopped
-            and old.weather_entity == weather and old.calendar_entities == calendars):
+            and old.weather_entity == weather and old.calendar_entities == calendars
+            and getattr(old, "announcement_calendar", "") == designated):
         return
     if old is not None:
         await old.async_stop()
@@ -305,7 +410,8 @@ async def _apply_context_options(hass: HomeAssistant, entry: ConfigEntry,
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """A removed installation leaves no Repairs issue behind."""
     from homeassistant.helpers import issue_registry as ir
-    ir.async_delete_issue(hass, DOMAIN, ISSUE_ADDON_VERSION)
+    for key in ISSUES_COMPAT:
+        ir.async_delete_issue(hass, DOMAIN, key)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -321,7 +427,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # listener keeps refreshing a coordinator nothing reads
             coordinator.async_stop()
         if not hass.data[DOMAIN]:
+            _unregister_voice(hass)
             for service in SERVICES:
+                if hass.services.has_service(DOMAIN, service):
+                    hass.services.async_remove(DOMAIN, service)
+            for service in PROGRAMMING_SERVICES:
                 if hass.services.has_service(DOMAIN, service):
                     hass.services.async_remove(DOMAIN, service)
             _remove_panel(hass)
@@ -357,6 +467,12 @@ ANNOUNCE_NOW_REFUSALS = {
     "busy": "Three announcements are already waiting. Try again in a moment.",
     "no_active_station": "Nothing is playing on a ParlorWave Radio station, so "
                          "there is no music to interrupt.",
+    "dj_speaker_not_playing": "The speaker the DJ is on is not playing right now, so the "
+                              "announcement was not sent. It is never sent to another speaker "
+                              "instead. A paused speaker stays the DJ's for up to 30 minutes.",
+    "dj_speaker_not_selected": "The DJ is still following a speaker that is no longer one of "
+                               "its chosen speakers, so the announcement was not sent. It is "
+                               "never sent to another speaker instead.",
     "empty": "The announcement has no words.",
     "too_long": "The announcement is longer than 240 characters.",
     "control_characters": "The announcement contains control characters.",
@@ -374,7 +490,7 @@ ANNOUNCE_NOW_RESPONSE = ("id", "state", "priority", "replayed", "duplicate_of",
 # ended, and when it aired. Nothing else of the backend's record.
 ANNOUNCE_REQUEST_VIEW = ("id", "request_id", "phase", "queue_id", "waiting_reason",
                          "expire_reason", "reason", "aired_at", "wait_until",
-                         "replayed", "duplicate_of")
+                         "replayed", "duplicate_of", "delivery", "plan", "carrier")
 
 FEEDBACK_SCHEMA = vol.Schema({
     vol.Optional("artist", default=""): cv.string,
@@ -494,6 +610,11 @@ def _register_services(hass: HomeAssistant) -> None:
             # rating or favourite feature), so the honest answer is to say
             # so. Reporting success here would be the panel showing a green
             # Done for a rating nothing recorded.
+            # A song from a service that takes thumbs through Music
+            # Assistant (Pandora) is rated there instead: the add-on sends it
+            # and names the service in `sent_to`. That rating went somewhere.
+            if isinstance(result, dict) and (result.get("sent_to") or result.get("rated")):
+                return
             if isinstance(result, dict) and result.get("updated_rows") == 0:
                 raise HomeAssistantError(
                     (f"\u201c{title}\u201d is not in your ParlorWave music "
@@ -510,11 +631,17 @@ def _register_services(hass: HomeAssistant) -> None:
         """Assist's door to mix directives: the same backend reader as the
         panel's Request Line. It returns the reply, so a conversation
         automation can say it (response_variable +
-        set_conversation_response). It never enqueues anything itself."""
+        set_conversation_response). It never enqueues anything itself.
+        It says who is asking (mix_caller), so standing programming stays
+        an administrator's (OD-A6-01)."""
         coordinator = _coordinator(hass)
+        is_admin, source = await mix_caller(hass, call.context)
         try:
             result = await coordinator.client.mix(
-                call.data["text"], call.data.get("player") or "")
+                call.data["text"], call.data.get("player") or "",
+                caller_is_admin=is_admin, caller_source=source)
+            result = await _mix_with_calendar(hass, coordinator, result,
+                                              caller_is_admin=is_admin, caller_source=source)
         except RadioServiceError as exc:
             raise HomeAssistantError(f"mix request failed: {exc}") from exc
         result = result if isinstance(result, dict) else {}
@@ -531,6 +658,7 @@ def _register_services(hass: HomeAssistant) -> None:
         schema=vol.Schema({vol.Required("text"): vol.All(cv.string, vol.Length(min=1, max=300)),
                            vol.Optional("player"): cv.string}),
         supports_response=SupportsResponse.OPTIONAL)
+
     hass.services.async_register(DOMAIN, SERVICE_START_RADIO, start_radio,
                                  schema=START_RADIO_SCHEMA)
     hass.services.async_register(DOMAIN, SERVICE_THUMBS_UP,
@@ -634,7 +762,12 @@ def _register_services(hass: HomeAssistant) -> None:
                 request_id=call.data.get("request_id"),
                 voice=call.data.get("voice"))
         except RefusedError as exc:
-            raise HomeAssistantError(ANNOUNCE_NOW_REFUSALS.get(
+            # A refusal is something the caller can correct (the switch is
+            # off, the DJ's speaker is paused, the words are too long), so it
+            # is a ServiceValidationError: Home Assistant answers a REST caller
+            # 400 and shows it as the caller's to fix, never as an internal
+            # error. A service that cannot be reached stays a HomeAssistantError.
+            raise ServiceValidationError(ANNOUNCE_NOW_REFUSALS.get(
                 exc.reason, f"Announce now refused: {exc.reason}")) from exc
         except RadioServiceError as exc:
             raise _voice_error("announce now", exc) from exc
@@ -668,8 +801,12 @@ def _register_services(hass: HomeAssistant) -> None:
     #     an id that resolves to no user (deleted, stale) is refused too
     #     (UnknownUser, an Unauthorized) -- before the backend is asked;
     #   * a call with NO user -- an automation, a script, a scene, Home
-    #     Assistant itself -- runs: only an administrator can write one,
-    #     and an automation a person triggers runs as that person.
+    #     Assistant itself -- runs: only an administrator can write one.
+    #     An automation a person starts (automation.trigger) can run in a
+    #     fresh context with no user, so it reaches the service as the
+    #     automation, not as that person (E6 review N-6; accepted by the
+    #     Owner 12-01: the administrator wrote it, and the gate for a
+    #     person's own call is unchanged).
     # announce_now / announce_now_cancel, the request and feedback services
     # are listener actions and stay open (household automations, voice
     # assistants). Ids, schemas and responses are unchanged.
@@ -703,6 +840,93 @@ def _register_services(hass: HomeAssistant) -> None:
                            vol.Required("authorized"): cv.boolean}))
 
 
+async def calendar_follow(hass: HomeAssistant, coordinator, result, *, caller_is_admin: bool,
+                          caller_source: str) -> tuple[bool, str | None, str, dict | None]:
+    """A backend answer that carries `calendar_write` -- a change to make on
+    the dedicated ParlorWave Announcements calendar -- is made HERE, in Home
+    Assistant (calendar_write.perform: that one calendar, refused by entity
+    for every other), then the backend is told it is made and its store
+    follows; its answer is the one returned. (ok, reason, sentence, the
+    backend's follow-up answer). A refusal has changed nothing."""
+    from . import calendar_write
+    plan = result.get("calendar_write") if isinstance(result, dict) else None
+    publisher = getattr(coordinator, "context_publisher", None)
+    selected = list(getattr(publisher, "calendar_entities", None) or [])
+    designated = getattr(publisher, "announcement_calendar", "")
+    done = await calendar_write.perform(hass, selected, plan, designated)
+    if not done.get("ok"):
+        return False, done.get("reason"), str(done.get("message") or ""), None
+    if not plan.get("entry_id"):
+        # a new announcement, a move or a change to every later one: the
+        # calendar IS the record; the backend's copy follows at this sync
+        if publisher is not None:
+            await publisher.async_refresh_announcements()
+        return True, done.get("reason") or plan.get("reason"), str(plan.get("said") or "Done."), None
+    try:
+        follow = await coordinator.client.programming_act(
+            plan.get("entry_id"), plan.get("action"), confirm=True,
+            caller_is_admin=caller_is_admin, caller_source=caller_source,
+            text=plan.get("text"), calendar_written=True)
+    except RadioServiceError:
+        follow = None
+    if publisher is not None:
+        await publisher.async_refresh_announcements()
+    if not isinstance(follow, dict) or not follow.get("ok"):
+        return True, "calendar_changed_store_behind", (
+            "The ParlorWave Announcements calendar has the change; the station catches up "
+            "within a few minutes."), follow if isinstance(follow, dict) else None
+    return True, follow.get("reason"), str(follow.get("message") or "Done."), follow
+
+
+async def _act_with_calendar(hass: HomeAssistant, coordinator, msg, *, caller_is_admin: bool,
+                             caller_source: str) -> dict[str, Any]:
+    """The card's control: one POST /programming/act; an announcement on the
+    dedicated calendar is then changed there (calendar_follow)."""
+    result = await coordinator.client.programming_act(
+        msg["entry_id"], msg["action"], confirm=bool(msg.get("confirm")),
+        caller_is_admin=caller_is_admin, caller_source=caller_source, text=msg.get("text"))
+    if not (isinstance(result, dict) and isinstance(result.get("calendar_write"), dict)):
+        return result
+    ok, reason, said, follow = await calendar_follow(
+        hass, coordinator, result, caller_is_admin=caller_is_admin, caller_source=caller_source)
+    if ok and follow:
+        return follow
+    return {"ok": ok, "reason": reason, "message": said, "stored": ok}
+
+
+async def _mix_with_calendar(hass: HomeAssistant, coordinator, result, *,
+                             caller_is_admin: bool, caller_source: str):
+    """The mix door's answer, with a yes to an announcement change on the
+    dedicated calendar made there; the reply is the outcome."""
+    if not (isinstance(result, dict) and isinstance(result.get("calendar_write"), dict)):
+        return result
+    ok, reason, said, _ = await calendar_follow(
+        hass, coordinator, result, caller_is_admin=caller_is_admin, caller_source=caller_source)
+    out = {k: v for k, v in result.items() if k != "calendar_write"}
+    out.update(ok=ok, reason=reason, reply=said)
+    return out
+
+
+async def mix_caller(hass: HomeAssistant, context) -> tuple[bool, str]:
+    """Who is asking through the conversational `mix` service (OD-A6-01):
+    in Home Assistant both an unattributed Assist voice satellite and an
+    automation call with no user, so no user is a ROOM VOICE -- never an
+    administrator ("assist_unattributed"). A user id is looked up: an
+    administrator or not ("assist_user"); an id no user answers to (deleted,
+    stale) fails closed to a listener ("assist_unknown_user"). Automations
+    that administer programming use the admin services, never this door."""
+    uid = getattr(context, "user_id", None)
+    if not uid:
+        return False, "assist_unattributed"
+    try:
+        user = await hass.auth.async_get_user(uid)
+    except Exception:  # noqa: BLE001 - unreadable is unknown: fails closed
+        user = None
+    if user is None:
+        return False, "assist_unknown_user"
+    return bool(getattr(user, "is_admin", False)), "assist_user"
+
+
 def _register_views(hass: HomeAssistant) -> None:
     """The authenticated upload view, once per process. Like static paths
     and websocket commands, a Home Assistant view cannot be unregistered,
@@ -711,9 +935,11 @@ def _register_views(hass: HomeAssistant) -> None:
     client."""
     if hass.data.get(DATA_VIEW_REGISTERED):
         return
-    from .http import BulletinAudioView, DiagnosticsExportView, VoiceSampleView
+    from .http import (BreakAudioView, BulletinAudioView, DiagnosticsExportView,
+                       VoiceSampleView)
     hass.http.register_view(VoiceSampleView())
     hass.http.register_view(BulletinAudioView())
+    hass.http.register_view(BreakAudioView())
     hass.http.register_view(DiagnosticsExportView())
     hass.data[DATA_VIEW_REGISTERED] = True
 
@@ -808,17 +1034,129 @@ def _key_refused(coordinator) -> bool:
                            ConfigEntryAuthFailed))
 
 
+#: what an automation may send programming_save_policy (the backend validates
+#: every value again and refuses what it cannot keep)
+PROGRAMMING_POLICY_FIELDS = ("subject", "mode", "every_n", "level", "date_start", "date_end",
+                             "weekdays", "time_start", "time_end", "policy_id", "player",
+                             "all_stations")
+
+
+async def _register_programming_services(hass: HomeAssistant, client) -> None:
+    """Programming Calendar E6 (OD-A6-01, PC-5): the administrator's three
+    doors -- programming_save_policy / programming_cancel /
+    programming_suspend -- exist only while the backend says its calendar is
+    on (GET /programming/admin "enabled": true). An install without it never
+    shows them; an older backend, or one that cannot be asked, is off (and a
+    reload after the calendar was switched off takes them away again).
+
+    Home Assistant's own admin service gate decides who may call them,
+    exactly as for the voice services:
+      * a person (context.user_id set) only as an administrator: a
+        non-administrator is refused Unauthorized and an id no user answers
+        to UnknownUser, before the backend is asked; such a call reaches the
+        backend as "ha_admin";
+      * no user -- an automation, a script, which only an administrator can
+        write -- runs, as "ha_automation".
+    Assist's conversation never calls them; a room voice uses the mix door,
+    where standing programming is refused. The backend holds the same line
+    (programming_calendar_off with its calendar off, admin_required for any
+    other caller), and saving or cancelling without confirm: true is only a
+    proposal there: the read-back, nothing stored -- as is a rest that lifts
+    a keep-out on every station ("*", or an all-stations keep-out)."""
+    try:
+        st = await client.programming_admin_status()
+        on = isinstance(st, dict) and st.get("enabled") is True
+    except RadioServiceError:
+        on = False
+    if not on:
+        for service in PROGRAMMING_SERVICES:
+            if hass.services.has_service(DOMAIN, service):
+                hass.services.async_remove(DOMAIN, service)
+        return
+    if hass.services.has_service(DOMAIN, SERVICE_PROGRAMMING_SAVE_POLICY):
+        return
+
+    def _source(call: ServiceCall) -> str:
+        # the admin gate has already refused every person who is not an
+        # administrator, and every id no user answers to
+        return "ha_admin" if getattr(call.context, "user_id", None) else "ha_automation"
+
+    async def _relay(what: str, fetch) -> dict[str, Any]:
+        try:
+            rec = await fetch()
+        except RadioServiceError as exc:
+            raise HomeAssistantError(f"{what} failed: {exc}") from exc
+        rec = rec if isinstance(rec, dict) else {}
+        if rec.get("ok") is not True:
+            raise HomeAssistantError(rec.get("message") or f"{what} refused: "
+                                                           f"{rec.get('reason') or 'unknown'}")
+        return rec
+
+    async def save_policy(call: ServiceCall) -> dict[str, Any]:
+        coordinator = _coordinator(hass)
+        fields = {k: call.data[k] for k in PROGRAMMING_POLICY_FIELDS if k in call.data}
+        return await _relay("programming save policy", lambda: coordinator.client
+                            .programming_save_policy(fields, confirm=bool(call.data.get("confirm")),
+                                                     caller_source=_source(call)))
+
+    async def cancel(call: ServiceCall) -> dict[str, Any]:
+        coordinator = _coordinator(hass)
+        return await _relay("programming cancel", lambda: coordinator.client.programming_cancel(
+            call.data["policy_id"], confirm=bool(call.data.get("confirm")),
+            caller_source=_source(call)))
+
+    async def suspend(call: ServiceCall) -> dict[str, Any]:
+        coordinator = _coordinator(hass)
+        return await _relay("programming suspend", lambda: coordinator.client.programming_suspend(
+            call.data.get("target") or "*", until=call.data.get("until"),
+            hours=call.data.get("hours"), confirm=bool(call.data.get("confirm")),
+            caller_source=_source(call)))
+
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_PROGRAMMING_SAVE_POLICY, save_policy,
+        schema=vol.Schema({
+            vol.Required("subject"): cv.string,
+            vol.Required("mode"): vol.In(["cadence", "prefer", "avoid"]),
+            vol.Optional("every_n"): vol.All(vol.Coerce(int), vol.Range(min=2, max=10)),
+            vol.Optional("level"): vol.In(["light", "normal", "heavy"]),
+            vol.Optional("date_start"): cv.string,
+            vol.Optional("date_end"): cv.string,
+            vol.Optional("weekdays"): [vol.Any(vol.Coerce(int), cv.string)],
+            vol.Optional("time_start"): cv.string,
+            vol.Optional("time_end"): cv.string,
+            vol.Optional("policy_id"): cv.string,
+            vol.Optional("player"): cv.string,
+            vol.Optional("all_stations"): cv.boolean,
+            vol.Optional("confirm", default=False): cv.boolean}),
+        supports_response=SupportsResponse.OPTIONAL)
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_PROGRAMMING_CANCEL, cancel,
+        schema=vol.Schema({vol.Required("policy_id"): cv.string,
+                           vol.Optional("confirm", default=False): cv.boolean}),
+        supports_response=SupportsResponse.OPTIONAL)
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_PROGRAMMING_SUSPEND, suspend,
+        schema=vol.Schema({vol.Optional("target", default="*"): cv.string,
+                           vol.Optional("until"): cv.string,
+                           vol.Optional("hours"): vol.All(vol.Coerce(float),
+                                                          vol.Range(min=0, max=168)),
+                           vol.Optional("confirm", default=False): cv.boolean}),
+        supports_response=SupportsResponse.OPTIONAL)
+
+
 def _register_websocket(hass: HomeAssistant) -> None:
     if hass.data.get(_WS_REGISTERED):
         return
     hass.data[_WS_REGISTERED] = True
     from homeassistant.components import websocket_api
 
-    def _command(ws_type: str, fetch, extra_schema=None, admin: bool = False):
+    def _command(ws_type: str, fetch, extra_schema=None, admin: bool = False,
+                 with_user: bool = False):
         """One command. `admin` puts Home Assistant's own administrator
         gate in front of it (websocket_api.require_admin): a write that
         changes the config entry is the options flow's kind of change, and
-        the options flow is an administrator's page."""
+        the options flow is an administrator's page. `with_user` hands
+        `fetch` the signed-in user as a third argument (or None)."""
         schema = {vol.Required("type"): ws_type}
         schema.update(extra_schema or {})
 
@@ -829,7 +1167,8 @@ def _register_websocket(hass: HomeAssistant) -> None:
                                       "ParlorWave Radio is not set up")
                 return
             try:
-                result = await fetch(coordinator, msg)
+                result = await (fetch(coordinator, msg, getattr(connection, "user", None))
+                                if with_user else fetch(coordinator, msg))
             except RadioServiceError as exc:
                 # a failure of the service itself is one Settings must not
                 # keep calling Ready (coordinator.invalidate_health)
@@ -856,6 +1195,32 @@ def _register_websocket(hass: HomeAssistant) -> None:
     _command("parlorwave_radio/history",
              lambda c, m: c.client.program_history(m.get("limit", 10)),
              {vol.Optional("limit"): int})
+    # The programming agenda: what is on now, coming up, resting and just
+    # finished, across announcements, the Programming Calendar and each
+    # queue's temporary mix. A READ, and for every signed-in listener (the
+    # calendar plan's UI-8: viewing is for everyone); nothing here changes
+    # programming, and an older backend answers 404 as a backend error.
+    _command("parlorwave_radio/programming",
+             lambda c, m: c.client.programming_agenda())
+    # The card's controls: Rest / Resume / Cancel on one agenda entry, or
+    # back_to_normal for everything. For every signed-in listener (anyone may
+    # cancel a scheduled song, rest tonight and resume); the backend holds
+    # the administrator's actions to the signed-in user being one, exactly
+    # as on the mix door (OD-A6-01).
+    # Cancel and Edit on an announcement (slice 3b): a Request Line one is
+    # changed in the backend's store; one on the dedicated ParlorWave
+    # Announcements calendar is changed in that calendar, here
+    # (_act_with_calendar). `text` is an edit's new words.
+    _command("parlorwave_radio/programming_act",
+             lambda c, m, user: _act_with_calendar(
+                 hass, c, m, caller_is_admin=bool(user is not None and user.is_admin),
+                 caller_source="panel"),
+             {vol.Required("entry_id"): vol.All(str, vol.Length(min=1, max=200)),
+              vol.Required("action"): vol.In(("rest", "resume", "cancel", "back_to_normal",
+                                              "edit")),
+              vol.Optional("confirm"): bool,
+              vol.Optional("text"): vol.All(str, vol.Length(min=1, max=500))},
+             with_user=True)
     # Broadcast Diagnostics (Settings, support details): why each DJ break
     # aired as written, aired as the station's own line, or did not air.
     # Read-only, and for administrators: it carries the drafts the station
@@ -966,9 +1331,18 @@ def _register_websocket(hass: HomeAssistant) -> None:
     # backend (the same reader Assist reaches through the `mix` service).
     # mix writes only the directive; the backend's boundary pass is what
     # may put ONE song next, under every queue rule. mix_status is a read.
+    # The panel's caller is the signed-in user: an administrator's words may
+    # reach standing programming (OD-A6-01); everyone else's are a listener's.
+    async def _mix(coordinator, msg, user):
+        admin = bool(user is not None and user.is_admin)
+        result = await coordinator.client.mix(msg["text"], caller_is_admin=admin,
+                                              caller_source="panel")
+        return await _mix_with_calendar(hass, coordinator, result, caller_is_admin=admin,
+                                        caller_source="panel")
     _command("parlorwave_radio/mix",
-             lambda c, m: c.client.mix(m["text"]),
-             {vol.Required("text"): vol.All(str, vol.Length(min=1, max=300))})
+             lambda c, m, user: _mix(c, m, user),
+             {vol.Required("text"): vol.All(str, vol.Length(min=1, max=300))},
+             with_user=True)
     _command("parlorwave_radio/mix_status",
              lambda c, m: c.client.mix_status())
     _command("parlorwave_radio/request_song",
@@ -984,13 +1358,15 @@ def _register_websocket(hass: HomeAssistant) -> None:
     # reason}), so the panel can say it in its own words.
     async def _announce_request(coordinator, msg):
         try:
-            rec = await coordinator.client.announce_request(msg["text"], msg["request_id"])
+            rec = await coordinator.client.announce_request(
+                msg["text"], msg["request_id"], msg.get("delivery"))
         except RefusedError as exc:
             return {"refused": exc.reason}
         return {k: rec[k] for k in ANNOUNCE_REQUEST_VIEW if k in rec}
     _command("parlorwave_radio/announce_request", _announce_request,
              {vol.Required("text"): vol.All(str, vol.Length(min=1, max=240)),
-              vol.Required("request_id"): vol.All(str, vol.Match(r"^rl-[0-9a-f]{16}$"))})
+              vol.Required("request_id"): vol.All(str, vol.Match(r"^rl-[0-9a-f]{16}$")),
+              vol.Optional("delivery"): vol.In(("now", "next"))})
 
     # ... and followed to its outcome: a READ of that one announcement. The
     # announcement is named by `announcement_id`, never `id`: Home
@@ -1410,6 +1786,52 @@ def _register_websocket(hass: HomeAssistant) -> None:
                 "selected": str(outputs.get("selected") or "")}
     _command("parlorwave_radio/outputs", _outputs)
 
+    # The music services Music Assistant connects (Pandora): read only. The
+    # account, its plan and its quality are Music Assistant's settings; this
+    # only says what was found and what the account was seen to allow.
+    async def _music_services(coordinator, msg):
+        res = await coordinator.client.providers_status()
+        if not isinstance(res, dict) or res.get("ok") is False:
+            return {"ok": False, "services": []}
+        rows = [r for r in res.get("services") or [] if isinstance(r, dict)]
+        return {"ok": True, "services": rows}
+    _command("parlorwave_radio/music_services", _music_services)
+
+    # Music knowledge: may discovery ADD streamed artists and albums to the
+    # Music Assistant library (opt-in, Owner 2026-12-21)? Reusing what the
+    # library already holds needs no switch.
+    async def _music_knowledge(coordinator, msg):
+        dj = (await coordinator.client.dj_settings()).get("settings") or {}
+        return {"ok": True, "library_additions": dj.get("talk_library_additions") is True}
+    _command("parlorwave_radio/music_knowledge", _music_knowledge)
+
+    async def _music_knowledge_set(coordinator, msg):
+        await coordinator.client.set_talk_library_additions(msg["library_additions"] is True)
+        return await _music_knowledge(coordinator, msg)
+    _command("parlorwave_radio/music_knowledge_set", _music_knowledge_set,
+             {vol.Required("library_additions"): cv.boolean}, admin=True)
+
+    # The Now Playing thumbs: one rating per song (the backend's
+    # track_ratings), read for the speaker on show and set or cleared on
+    # it. The speaker is the Music Assistant player behind the entity
+    # (`mass_player_id`); without one the backend uses the DJ's speaker.
+    def _rating_queue(msg) -> str:
+        ent = msg.get("entity_id") or ""
+        state = hass.states.get(ent) if ent else None
+        return str(((state and state.attributes) or {}).get("mass_player_id") or "")
+
+    async def _rating(coordinator, msg):
+        return await coordinator.client.rating(_rating_queue(msg))
+    _command("parlorwave_radio/rating", _rating,
+             {vol.Optional("entity_id"): str})
+
+    async def _rate(coordinator, msg):
+        return await coordinator.client.rate(msg["rating"], queue_id=_rating_queue(msg),
+                                             title=msg.get("title") or "")
+    _command("parlorwave_radio/rate", _rate,
+             {vol.Required("rating"): vol.In(["up", "down", "clear"]),
+              vol.Optional("entity_id"): str, vol.Optional("title"): str})
+
     async def _outputs_set(coordinator, msg):
         """Write the allow-list. The ONE write path is the client method the
         options flow already used, so both surfaces reach the backend the
@@ -1495,8 +1917,12 @@ def _register_websocket(hass: HomeAssistant) -> None:
             return out
 
         calendars = rows("calendar", calendars_selected)
+        from . import calendar_write
         for r in calendars:
             r["failed"] = r["entity_id"] in failed
+            # may it hold announcements ParlorWave writes? (its own word)
+            r["can_write"] = calendar_write.allows(hass, r["entity_id"]).get("create", False)
+        designated = str(options.get(CONF_ANNOUNCEMENT_CALENDAR) or "")
         return {
             "ok": True,
             "weather": {"selected": weather_selected,
@@ -1505,6 +1931,13 @@ def _register_websocket(hass: HomeAssistant) -> None:
             "calendars": {"selected": calendars_selected,
                           "live": list(getattr(publisher, "calendar_entities", None) or []),
                           "entities": calendars},
+            # the one calendar announcements are written to (calendar_write)
+            "announcement_calendar": calendar_write.designation_state(
+                hass, calendars_selected, designated),
+            # opt-in; off on a clean install and on an upgrade (Owner 12-21)
+            "voice_control": {"enabled": options.get(CONF_VOICE_CONTROL) is True,
+                              "active": bool((hass.data.get(f"{DOMAIN}_voice") or {})
+                                             .get("enabled"))},
         }
 
     async def _pending_by_calendar(coordinator) -> tuple[dict[str, int], bool]:
@@ -1578,16 +2011,31 @@ def _register_websocket(hass: HomeAssistant) -> None:
                     raise RadioServiceError("That calendar is not in Home Assistant")
                 want_list.append(e)
             options[CONF_CALENDAR_ENTITIES] = want_list
+        if msg.get("announcement_calendar") is not None:
+            # "" automatic, "none", or one calendar that is (or is now being)
+            # selected: a calendar nobody reads is never the one written to
+            want = str(msg["announcement_calendar"]).strip()
+            selected_now = [str(e) for e in (options.get(CONF_CALENDAR_ENTITIES) or []) if e]
+            if want not in ("", "none") and (not want.startswith("calendar.")
+                                             or want not in selected_now):
+                raise RadioServiceError("Choose the announcements calendar from the selected "
+                                        "calendars")
+            options[CONF_ANNOUNCEMENT_CALENDAR] = want
+        if msg.get("voice_control") is not None:
+            options[CONF_VOICE_CONTROL] = msg["voice_control"] is True
         changed = bool(hass.config_entries.async_update_entry(entry, options=options))
         if changed:
             await _apply_context_options(hass, entry, coordinator)
+        _apply_voice_option(hass)
         out = _context_inventory(coordinator, entry)
         out["changed"] = changed
         out["pending"], out["deselect_cancels"] = await _pending_by_calendar(coordinator)
         return out
     _command("parlorwave_radio/context_sources_set", _context_sources_set,
              {vol.Optional("weather"): vol.Any(None, cv.string),
-              vol.Optional("calendars"): vol.Any(None, [cv.string])},
+              vol.Optional("calendars"): vol.Any(None, [cv.string]),
+              vol.Optional("announcement_calendar"): vol.Any(None, cv.string),
+              vol.Optional("voice_control"): vol.Any(None, cv.boolean)},
              admin=True)
 
     # --- entity identity ---------------------------------------------------
